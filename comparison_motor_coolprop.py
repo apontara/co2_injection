@@ -10,7 +10,7 @@ Comparador completo (CO2 puro) com:
 - Meu motor (defensável): GERG-2008 e PC-SAFT via wrappers teqp
 
 """
-
+# testesteste
 import argparse
 import csv
 import numpy as np
