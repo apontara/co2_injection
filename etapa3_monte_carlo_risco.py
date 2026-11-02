@@ -109,9 +109,12 @@ if __name__ == "__main__":
     # --------------------------------------------------------------------------
     iniciar_etapa("ETAPA 3.1", "Eixo temporal do Monte Carlo (horizonte lido das simulações CMG)")
     try:
-        horizonte = float(pacote["horizonte_dias"])
+        horizonte_dados = float(pacote.get("horizonte_dados_dias", pacote["horizonte_dias"]))
+        horizonte = float(pacote.get("horizonte_fisica_dias", horizonte_dados))
+        horizonte_norm = float(pacote.get("horizonte_normalizacao_dias", horizonte_dados))
         data0 = datetime.fromisoformat(pacote["data_inicial"])
         data_fim = data0 + timedelta(days=horizonte)
+        data_fim_dados = data0 + timedelta(days=horizonte_dados)
         datas, k = [data0], 1
         while True:
             d = somar_anos(data0, k * cfg.PASSO_TEMPO_MC_ANOS)
@@ -120,9 +123,16 @@ if __name__ == "__main__":
             datas.append(d)
             k += 1
         datas.append(data_fim)
+        if data_fim_dados < data_fim and data_fim_dados not in datas:
+            datas = sorted(datas + [data_fim_dados])
         dias = np.array([(d - data0).total_seconds() / 86400.0 for d in datas])
-        t_norm = torch.as_tensor(dias / horizonte, dtype=torch.float32)
+        t_norm = torch.as_tensor(dias / horizonte_norm, dtype=torch.float32)
         rotulos = [f"{d:%Y-%m-%d}" for d in datas]
+        regimes = ["calibrado_dados" if x <= horizonte_dados + 1e-6 else "extrapolado_fisica" for x in dias]
+        if horizonte > horizonte_dados:
+            aviso(f"De {data_fim_dados:%Y-%m-%d} a {data_fim:%Y-%m-%d} não há dados do CMG: o ROM ali é "
+                  f"restringido só pela física (operação '{pacote.get('operacao_pos_horizonte')}'). "
+                  "Esses instantes saem marcados como 'extrapolado_fisica'.")
         concluir_etapa("ETAPA 3.1", f"{len(datas)} instantes de {rotulos[0]} a {rotulos[-1]} ({horizonte:g} dias).")
     except Exception as e:
         tratar_erro_etapa("ETAPA 3.1 (Eixo Temporal)", e)
@@ -140,7 +150,7 @@ if __name__ == "__main__":
         for s, nome in enumerate(nomes_series):
             est = percentis(series_mc[..., s])
             for t, rot in enumerate(rotulos):
-                linhas_series.append({"Serie": nome, "Data": rot, "Dias": dias[t],
+                linhas_series.append({"Serie": nome, "Data": rot, "Dias": dias[t], "Regime": regimes[t],
                                       **{k: float(v[t]) for k, v in est.items()}})
 
         df_ipcc = pd.DataFrame()
@@ -152,7 +162,7 @@ if __name__ == "__main__":
             fracao_perdida = 1.0 - retencao
             est = percentis(retencao)
             df_ipcc = pd.DataFrame({
-                "Data": rotulos, "Dias": dias,
+                "Data": rotulos, "Dias": dias, "Regime": regimes,
                 "Retencao_P10": est["P10"], "Retencao_P50": est["P50"], "Retencao_P90": est["P90"],
                 "Retencao_Media": est["Media"],
                 "Prob_Atende_Meta": np.nanmean(retencao >= crit["meta_retencao"], axis=0),
@@ -217,7 +227,7 @@ if __name__ == "__main__":
                 aviso(f"Critério '{nome}': tipo desconhecido '{crit_exc['tipo']}'.")
                 continue
             for t, rot in enumerate(rotulos):
-                linhas_exc.append({"Criterio": nome, "Data": rot, "Dias": dias[t],
+                linhas_exc.append({"Criterio": nome, "Data": rot, "Dias": dias[t], "Regime": regimes[t],
                                    "Probabilidade_Excedencia": float(prob[t]), "N_Realizacoes": n_usado})
             print(f" -> {nome:<45} P(fim) = {prob[-1]:.2%} | máx = {np.max(prob):.2%}", flush=True)
         concluir_etapa("ETAPA 3.3", f"{len(cfg.CRITERIOS_EXCEDENCIA)} critério(s) avaliado(s).")
@@ -257,6 +267,7 @@ if __name__ == "__main__":
             for i in range(d):
                 for t, rot in enumerate(rotulos):
                     linhas_imp_t.append({"Saida": saida, "Incerteza": nomes_inc[i], "Data": rot,
+                                         "Regime": regimes[t],
                                          "ST_efeito_total": float(st[i, t, o])})
             print(f" -> {saida:<22} mais importante no fim: {nomes_inc[ordem[0]]} "
                   f"(ST={st[ordem[0], -1, o]:.3f})", flush=True)
@@ -271,9 +282,12 @@ if __name__ == "__main__":
     try:
         if cfg.DATA_MAPAS_3D:
             data_alvo = datetime.strptime(cfg.DATA_MAPAS_3D, "%Y-%m-%d")
-            t_alvo = min(max((data_alvo - data0).total_seconds() / 86400.0 / horizonte, 0.0), 1.0)
+            dias_alvo = min(max((data_alvo - data0).total_seconds() / 86400.0, 0.0), horizonte)
         else:
-            data_alvo, t_alvo = data_fim, 1.0
+            data_alvo, dias_alvo = data_fim, horizonte
+        t_alvo = dias_alvo / horizonte_norm
+        if dias_alvo > horizonte_dados:
+            aviso(f"Mapas 3D em {data_alvo:%Y-%m-%d}: instante sem dados do CMG (extrapolado pela física).")
         ativos = mascara.reshape(-1) > 0
         n_at, n_bins, n_mc = int(ativos.sum()), 100, params_mc.shape[0]
         idx_sg = grid_props.index("SG") if "SG" in grid_props else None

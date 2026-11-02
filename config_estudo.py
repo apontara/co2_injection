@@ -18,7 +18,8 @@ PASTA_CMG = r"C:\Users\Andre\Downloads\cmg"
 
 # Deck de ENTRADA do CMG (.dat) com os *INCLUDE na mesma pasta ou em subpastas.
 # O .out NÃO serve: ele ecoa os includes truncados e é gerado só depois da simulação.
-DECK_BASE = os.path.join(PASTA_CMG, "UNISIM_IV_2022_base_case.dat")
+DECK_BASE = os.path.join(
+    PASTA_CMG, "UNISIM_IV_2022_base_case_PP321_Full2500_12_alternando.dat")
 
 # Pasta onde a etapa 1 cria um subdiretório por cenário (SIM_0001/SIM_0001.dat ...).
 # Rode cada .dat no CMG dentro da própria pasta: o .sr3 sai ao lado do .dat.
@@ -60,12 +61,12 @@ PASSO_EXTENSAO_ANOS = 1
 #   {"tipo": "mult_array", "arrays": ["POR"]}                  -> *MOD multiplicativo após o *INCLUDE
 #   {"tipo": "taxa_injecao", "controles": ["STG"]}             -> escala OPERATE/TARGET/ALTER dos injetores
 CONFIG_INCERTEZAS = {
-    "TRANSF_Fault_4": {"dist": "loguniform", "low": 1e-8, "high": 1e-4,
-                       "aplicar": {"tipo": "transf", "falha": "Fault 4"}},
-    "TRANSF_Fault_5": {"dist": "loguniform", "low": 1e-2, "high": 1.0,
-                       "aplicar": {"tipo": "transf", "falha": "Fault 5"}},
-    "TRANSF_Fault_6": {"dist": "loguniform", "low": 1e-4, "high": 1e-1,
-                       "aplicar": {"tipo": "transf", "falha": "Fault 6"}},
+    "TRANSF_Fault_41": {"dist": "loguniform", "low": 1e-8, "high": 1e-4,
+                        "aplicar": {"tipo": "transf", "falha": "Fault 41"}},
+    "TRANSF_Fault_51": {"dist": "loguniform", "low": 1e-2, "high": 1.0,
+                        "aplicar": {"tipo": "transf", "falha": "Fault 51"}},
+    "TRANSF_Fault_61": {"dist": "loguniform", "low": 1e-4, "high": 1e-1,
+                        "aplicar": {"tipo": "transf", "falha": "Fault 61"}},
     "Mult_Taxa_Injecao_CO2": {"dist": "triangular", "low": 0.70, "mode": 1.00, "high": 1.30,
                               "aplicar": {"tipo": "taxa_injecao", "controles": ["STG"]}},
     "Mult_Porosidade": {"dist": "normal", "mean": 1.0, "std": 0.08, "low": 0.80, "high": 1.20,
@@ -102,7 +103,28 @@ PESOS_PERDA = {
     "latente": 0.1,               # consistência z_surrogate x z_encoder
     "pinn": 0.01,                 # física (após o aquecimento)
 }
-EPOCAS_AQUECIMENTO_PINN = 5       # PINN desligada nas primeiras épocas e ligada em rampa
+# PINN desligada nas primeiras épocas e ligada em rampa
+EPOCAS_AQUECIMENTO_PINN = 5
+
+# ------------------------------------------------------------------------------
+# FÍSICA ALÉM DO HORIZONTE DOS DADOS (PINN EM PONTOS DE COLOCAÇÃO)
+# ------------------------------------------------------------------------------
+# A cada lote, cenários sorteados no espaço de incertezas e instantes sorteados no tempo
+# recebem SÓ a perda física (sem dados do CMG). Com HORIZONTE_FISICA_ATE depois do fim
+# das simulações, a física passa a ser imposta também no período sem dados, e a etapa 3
+# estende o Monte Carlo até essa data (marcando esse trecho como "extrapolado_fisica").
+HORIZONTE_FISICA_ATE = None       # ex.: "2100-01-01"; None = apenas o horizonte dos .sr3
+N_COLOCACAO_POR_LOTE = 2          # cenários sorteados por lote com perda só física
+FRACAO_COLOCACAO_ALEM = 0.7       # fração desses instantes depois do horizonte dos dados
+# Balanço global: retido(t) - retido(0) = injetado(t) - produzido(t). Vale quando "retido"
+# (CRITERIO_IPCC) cobre todo o reservatório (setor FIELD); desligue para setores parciais.
+BALANCO_MASSA_FECHADO = True
+# Operação dos poços depois do horizonte dos dados (o que a física deve supor):
+#   "manter" -> taxas de injeção/produção continuam as do fim dos dados
+#   "zero"   -> poços fechados (pós-injeção)
+#   None     -> não impõe (só balanço de massa e acumulados não decrescentes)
+OPERACAO_POS_HORIZONTE = "manter"
+PESO_FISICA_COLOCACAO = 1.0       # multiplica PESOS_PERDA["pinn"] nos pontos de colocação
 
 # ------------------------------------------------------------------------------
 # MONTE CARLO E RISCO (ETAPA 3)
@@ -111,8 +133,10 @@ N_REALIZACOES_MC = 2000
 PASSO_TEMPO_MC_ANOS = 1.0
 DATA_MAPAS_3D = None              # None = fim do horizonte; ou "AAAA-MM-DD"
 LIMIAR_SG_PLUMA = 0.05
-N_REALIZACOES_PLUMA = 500         # subconjunto usado nos critérios espaciais (decodifica 3D)
-N_BASE_SOBOL = 2048               # custo = N_BASE_SOBOL x (d + 2) avaliações do ROM
+# subconjunto usado nos critérios espaciais (decodifica 3D)
+N_REALIZACOES_PLUMA = 500
+# custo = N_BASE_SOBOL x (d + 2) avaliações do ROM
+N_BASE_SOBOL = 2048
 
 # Critério do IPCC: retenção >= 99% do CO2 na região de armazenamento.
 #   retenção(t) = retido(t) / [retido(t0) + injetado(t) - produzido(t)]

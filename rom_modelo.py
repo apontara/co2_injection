@@ -169,13 +169,20 @@ class UniversalCMG3DAutoencoder(nn.Module):
 # ==============================================================================
 
 class UniversalLatentSurrogate(nn.Module):
-    """MLP (incertezas normalizadas em [0,1], t/horizonte) -> z(t)."""
+    """
+    MLP (incertezas normalizadas em [0,1], t) -> z(t).
+    t = dias / horizonte_total (dados + física). Além de t, a rede recebe
+    log(1 + t*r)/log(1 + r), com r = horizonte_total / horizonte_dados: quando a física vai
+    muito além dos dados, o trecho com dados continua ocupando boa parte da escala de entrada.
+    """
 
-    def __init__(self, n_incertezas, latent_dim):
+    def __init__(self, n_incertezas, latent_dim, razao_horizonte=1.0):
         super().__init__()
-        self.args = dict(n_incertezas=int(n_incertezas), latent_dim=int(latent_dim))
+        self.args = dict(n_incertezas=int(n_incertezas), latent_dim=int(latent_dim),
+                         razao_horizonte=float(razao_horizonte))
         self.n_incertezas, self.latent_dim = int(n_incertezas), int(latent_dim)
-        in_dim = self.n_incertezas + 1
+        self.razao_horizonte = max(float(razao_horizonte), 1.0)
+        in_dim = self.n_incertezas + 2
         hidden = max(64, int(2 ** math.ceil(math.log2(max(in_dim, self.latent_dim) * 2))))
         n_hidden = int(np.clip(round(math.log2(max(self.latent_dim / max(in_dim, 1), 2))) + 1, 2, 4))
         camadas = [nn.Linear(in_dim, hidden), nn.GELU()]
@@ -183,8 +190,9 @@ class UniversalLatentSurrogate(nn.Module):
             camadas += [nn.Linear(hidden, hidden), nn.GELU()]
         camadas.append(nn.Linear(hidden, self.latent_dim))
         self.net = nn.Sequential(*camadas)
-        print(f" -> [Surrogate Auto-Config] In_Dim={in_dim} ({self.n_incertezas} incertezas + t) | "
-              f"Hidden={n_hidden}x{hidden} | Out_Latent_Dim={self.latent_dim}", flush=True)
+        print(f" -> [Surrogate Auto-Config] In_Dim={in_dim} ({self.n_incertezas} incertezas + t + log t) | "
+              f"Hidden={n_hidden}x{hidden} | Out_Latent_Dim={self.latent_dim} | "
+              f"Horizonte total/dados={self.razao_horizonte:.3g}", flush=True)
 
     def forward(self, params_norm, t_norm):
         B = t_norm.shape[0]
@@ -192,7 +200,9 @@ class UniversalLatentSurrogate(nn.Module):
             params_norm = params_norm.unsqueeze(0)
         if params_norm.shape[0] == 1 and B > 1:
             params_norm = params_norm.expand(B, -1)
-        return self.net(torch.cat([params_norm, t_norm], dim=1))
+        r = self.razao_horizonte
+        t_log = torch.log1p(torch.clamp(t_norm, min=0.0) * r) / math.log1p(r)
+        return self.net(torch.cat([params_norm, t_norm, t_log], dim=1))
 
 
 # ==============================================================================
@@ -293,7 +303,7 @@ class CMG_GEM_3D_PINN_Loss(nn.Module):
     O termo 4 usa dm/dt por bloco (diferença central no tempo do Surrogate) e é normalizado
     pela soma das magnitudes de seus termos (resíduo relativo, adimensional).
     Canais ausentes usam valores típicos (DEN*, VIS*, KR* = S^2, frações de CO2).
-    Poços não entram como fonte: o resíduo é alto nos blocos completados.
+    Os poços não entram como fonte: os blocos perfurados (e vizinhos) ficam fora do termo 4.
     """
     PADROES = {
         "G": {"rho": 600.0, "mu": 0.05, "x": 0.5},
@@ -306,11 +316,15 @@ class CMG_GEM_3D_PINN_Loss(nn.Module):
         "W": ("SW", "DENW", "KRW", "VISW", "W_CO2"),
     }
 
-    def __init__(self, grid_props, geometria, mascara):
+    def __init__(self, grid_props, geometria, mascara, mascara_pocos=None):
         super().__init__()
         self.grid_props = [p.upper() for p in grid_props]
-        t = lambda a: torch.as_tensor(np.asarray(a, dtype=np.float32)).view(1, 1, *np.shape(a))
+        t = lambda a: torch.as_tensor(np.ascontiguousarray(a, dtype=np.float32)).view(1, 1, *np.shape(a))
         self.register_buffer("mask", t(mascara))
+        sem_pocos = np.asarray(mascara, dtype=np.float32)
+        if mascara_pocos is not None:
+            sem_pocos = sem_pocos * (~np.asarray(mascara_pocos, dtype=bool))
+        self.register_buffer("mask_pde", t(sem_pocos))
         for nome in ("dx", "dy", "dz"):
             self.register_buffer(nome, torch.clamp(t(geometria[nome]), min=1e-3))
         self.register_buffer("prof", t(geometria["profundidade"]))
@@ -412,9 +426,12 @@ class CMG_GEM_3D_PINN_Loss(nn.Module):
             massa_t, fluxo = self._massa_e_fluxo(campos_t, por0, perm, com_fluxo=True)
             massa_p, _ = self._massa_e_fluxo(campos_mais, por0, perm, com_fluxo=False)
             massa_m, _ = self._massa_e_fluxo(campos_menos, por0, perm, com_fluxo=False)
-            dmdt = (massa_p - massa_m) / dt_segundos
-            div = sum(self._derivada(fluxo[d], d + 2) for d in range(3)) * m
-            residuo = (dmdt + div) * m
+            if torch.is_tensor(dt_segundos):
+                dt_segundos = dt_segundos.view(-1, 1, 1, 1, 1)
+            m_pde = self.mask_pde
+            dmdt = (massa_p - massa_m) / dt_segundos * m_pde
+            div = sum(self._derivada(fluxo[d], d + 2) for d in range(3)) * m_pde
+            residuo = dmdt + div
             escala = torch.sum(dmdt ** 2 + div ** 2) + 1e-30
             partes["massa_co2"] = torch.sum(residuo ** 2) / escala
 
@@ -462,8 +479,9 @@ class DatasetSimulacoesCMG(Dataset):
             for p in passos:
                 self.indice.append((r_idx, p))
 
-        dias_max = max(self.leitores[r].dias_master[p] for r, p in self.indice)
-        self.horizonte_dias = float(horizonte_dias or dias_max)
+        # horizonte_dados_dias: último mapa simulado; horizonte_dias: normaliza t (pode incluir física além)
+        self.horizonte_dados_dias = float(max(self.leitores[r].dias_master[p] for r, p in self.indice))
+        self.horizonte_dias = float(horizonte_dias or self.horizonte_dados_dias)
 
     def definir_escalas(self, escalas, escalas_series):
         self.escalas = np.asarray(escalas, dtype=np.float32)

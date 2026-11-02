@@ -3,8 +3,13 @@ ETAPA 2 - TREINAMENTO HÍBRIDO DO ROM (AUTOENCODER 3D + SURROGATE LATENTE + PINN
 
 Entrada : - plano_simulacoes_lhs_doe.xlsx (etapa 1): valores EXATOS das incertezas de cada cenário
           - os .sr3 rodados no CMG para cada cenário (SIM_XXXX/SIM_XXXX.sr3)
-          - o deck base (.dat) para os arrays estáticos (POR, PERM, falhas)
-Saída   : rom_unisim_calibrado.pt (pesos, escalas, horizonte, máscara e métricas de validação cega)
+          - o deck base (.dat) para os arrays estáticos (POR, PERM, falhas) e as perfurações
+Saída   : rom_unisim_calibrado.pt (pesos, escalas, horizontes, máscara e métricas de validação cega)
+
+A física é imposta em dois lugares:
+  - nos snapshots do CMG (junto com os dados);
+  - em pontos de colocação: cenários e instantes sorteados, inclusive depois do fim das
+    simulações (HORIZONTE_FISICA_ATE), onde só a física restringe o modelo.
 """
 
 from rom_utils import (aviso, carregar_config, concluir_etapa, configurar_console, iniciar_etapa,
@@ -15,6 +20,7 @@ iniciar_etapa("ETAPA 2.0", "Importação de bibliotecas e leitura da configuraç
 try:
     import os
     import time
+    from datetime import datetime
 
     import numpy as np
     import pandas as pd
@@ -22,13 +28,21 @@ try:
     import torch.nn.functional as F
     from torch.utils.data import DataLoader
 
-    from rom_amostragem import NormalizadorEntradas
+    from rom_amostragem import CustomLHSSampler, NormalizadorEntradas
     from rom_cmg_io import CMGDeck, LeitorSR3, data_cmg_para_datetime, localizar_sr3
     from rom_modelo import (CMG_GEM_3D_PINN_Loss, ConstrutorEstaticos, DatasetSimulacoesCMG,
                             UniversalCMG3DAutoencoder, UniversalLatentSurrogate, estimar_escalas,
                             salvar_rom)
 
     cfg = carregar_config()
+    # Opções novas com padrão, para configurações antigas continuarem funcionando
+    HORIZONTE_FISICA_ATE = getattr(cfg, "HORIZONTE_FISICA_ATE", None)
+    N_COLOCACAO = getattr(cfg, "N_COLOCACAO_POR_LOTE", 2)
+    FRACAO_ALEM = getattr(cfg, "FRACAO_COLOCACAO_ALEM", 0.7)
+    BALANCO_FECHADO = getattr(cfg, "BALANCO_MASSA_FECHADO", True)
+    OPERACAO_POS = getattr(cfg, "OPERACAO_POS_HORIZONTE", "manter")
+    PESO_COLOCACAO = getattr(cfg, "PESO_FISICA_COLOCACAO", 1.0)
+    DELTA_T_PINN_DIAS = 30.0  # passo da diferença central no tempo (dm/dt e taxas)
     concluir_etapa("ETAPA 2.0", f"PyTorch {torch.__version__}")
 except Exception as e:
     tratar_erro_etapa("ETAPA 2.0 (Importação/Configuração)", e,
@@ -47,6 +61,104 @@ def peso_pinn(epoca):
     return base * min(1.0, (epoca - aquec + 1) / max(aquec, 1))
 
 
+# ------------------------------------------------------------------------------
+# Perdas físicas
+# ------------------------------------------------------------------------------
+def instantes_vizinhos(t_n):
+    """t ± Δt (Δt = DELTA_T_PINN_DIAS) e o intervalo em dias de cada amostra."""
+    delta = DELTA_T_PINN_DIAS / horizonte_norm_dias
+    t_mais = t_n + delta
+    t_menos = torch.clamp(t_n - delta, min=0.0)
+    dt_dias = (t_mais - t_menos).view(-1) * horizonte_norm_dias
+    return t_mais, t_menos, dt_dias
+
+
+def perda_fisica_campos(params_n, t_n, por0, perm, campo_t_n):
+    """Resíduos da PINN nos campos 3D decodificados do Surrogate."""
+    if pinn.tem_pde:
+        t_mais, t_menos, dt_dias = instantes_vizinhos(t_n)
+        campo_mais = model_ae.decode(surrogate(params_n, t_mais), mascara)
+        campo_menos = model_ae.decode(surrogate(params_n, t_menos), mascara)
+    else:
+        campo_mais = campo_menos = campo_t_n
+        dt_dias = torch.ones(t_n.shape[0], device=t_n.device)
+    return pinn(model_ae.para_fisico(campo_t_n), model_ae.para_fisico(campo_mais),
+                model_ae.para_fisico(campo_menos), dt_dias * 86400.0, por0, perm)
+
+
+def series_fisicas(params_n, t_n):
+    return model_ae.series_para_fisico(model_ae.special_head(surrogate(params_n, t_n)))
+
+
+def perda_fisica_series(params_n, t_n):
+    """
+    Física das séries escalares (sem dados):
+      balanço global   retido(t) - retido(0) = injetado(t) - produzido(t)
+      acumulados       injetado e produzido não decrescem no tempo
+      operação         depois do horizonte dos dados, taxa = a do fim dos dados ("manter") ou 0 ("zero")
+    """
+    zero = t_n.sum() * 0.0
+    if papeis is None:
+        return zero, {}
+    inj, prod, ret = papeis["injetado"], papeis["produzido"], papeis["retido"]
+    acumulados = [inj] + ([prod] if prod is not None else [])
+    esc = model_ae.escalas_series
+    s_t, s_0 = series_fisicas(params_n, t_n), series_fisicas(params_n, torch.zeros_like(t_n))
+    t_mais, t_menos, dt_dias = instantes_vizinhos(t_n)
+    s_p, s_m = series_fisicas(params_n, t_mais), series_fisicas(params_n, t_menos)
+    partes = {}
+
+    if BALANCO_FECHADO:
+        res = (s_t[:, ret].sum(1) - s_0[:, ret].sum(1)) - (s_t[:, inj] - s_0[:, inj])
+        if prod is not None:
+            res = res + (s_t[:, prod] - s_0[:, prod])
+        partes["balanco_massa"] = torch.mean((res / esc[inj]) ** 2)
+
+    variacao = (s_p - s_m)[:, acumulados] / esc[acumulados]
+    partes["acumulado_crescente"] = torch.mean(F.relu(-variacao) ** 2)
+
+    alem = t_n.view(-1) > t_dados_norm + 1e-6
+    if OPERACAO_POS in ("manter", "zero") and bool(alem.any()):
+        taxa = (s_p - s_m)[:, acumulados] / dt_dias.view(-1, 1)
+        escala_taxa = esc[acumulados] / horizonte_dados_dias
+        if OPERACAO_POS == "zero":
+            alvo = torch.zeros_like(taxa)
+        else:
+            t_fim = torch.full_like(t_n, t_dados_norm)
+            fm, fmn, dt_fim = instantes_vizinhos(t_fim)
+            alvo = ((series_fisicas(params_n, fm) - series_fisicas(params_n, fmn))[:, acumulados]
+                    / dt_fim.view(-1, 1)).detach()
+        partes["operacao_pos_horizonte"] = torch.mean((((taxa - alvo) / escala_taxa)[alem]) ** 2)
+
+    return sum(partes.values()), partes
+
+
+def perda_colocacao():
+    """Cenários e instantes sorteados (dentro e além do horizonte dos dados) só com perda física."""
+    zero = torch.zeros((), device=device)
+    if N_COLOCACAO <= 0:
+        return zero, {}
+    u = rng.random((N_COLOCACAO, len(nomes_inc)))
+    params_fis = torch.as_tensor(sampler.transformar_uniformes(u), dtype=torch.float32, device=device)
+    params_n = normalizador.normalizar(params_fis)
+    if t_dados_norm < 1.0:
+        alem = rng.random(N_COLOCACAO) < FRACAO_ALEM
+        t = np.where(alem, rng.uniform(t_dados_norm, 1.0, N_COLOCACAO), rng.uniform(0.0, t_dados_norm, N_COLOCACAO))
+    else:
+        t = rng.uniform(0.0, 1.0, N_COLOCACAO)
+    t_n = torch.as_tensor(t, dtype=torch.float32, device=device).view(-1, 1)
+    _, por0, perm = construtor(params_fis)
+    campo = model_ae.decode(surrogate(params_n, t_n), mascara)
+    perda_c, partes_c = perda_fisica_campos(params_n, t_n, por0, perm, campo)
+    perda_s, partes_s = perda_fisica_series(params_n, t_n)
+    partes = {f"col_{k}": float(v) for k, v in partes_c.items()}
+    partes.update({f"col_{k}": float(v.detach()) for k, v in partes_s.items()})
+    return perda_c + perda_s, partes
+
+
+# ------------------------------------------------------------------------------
+# Passo de treino / avaliação
+# ------------------------------------------------------------------------------
 def passo_lote(lote, treinar, epoca):
     dyn_n, params_fis, params_n, t_n, series_n = [x.to(device) for x in lote]
     static_n, por0, perm = construtor(params_fis)
@@ -64,14 +176,11 @@ def passo_lote(lote, treinar, epoca):
     }
     partes_pinn = {}
     w_pinn = peso_pinn(epoca) if treinar else 0.0
-    if w_pinn > 0 and pinn.tem_pde:
-        delta = 0.01  # 1% do horizonte para a derivada temporal por bloco
-        campo_mais = model_ae.decode(surrogate(params_n, t_n + delta), mascara)
-        campo_menos = model_ae.decode(surrogate(params_n, t_n - delta), mascara)
-        dt_seg = 2 * delta * horizonte_dias * 86400.0
-        perda_pinn, partes_pinn = pinn(model_ae.para_fisico(campo_sur), model_ae.para_fisico(campo_mais),
-                                       model_ae.para_fisico(campo_menos), dt_seg, por0, perm)
-        perdas["pinn"] = perda_pinn
+    if w_pinn > 0:
+        perda_dados, partes = perda_fisica_campos(params_n, t_n, por0, perm, campo_sur)
+        perda_col, partes_col = perda_colocacao()
+        perdas["pinn"] = perda_dados + PESO_COLOCACAO * perda_col
+        partes_pinn = {**partes, **partes_col}
 
     total = sum(cfg.PESOS_PERDA[k] * v for k, v in perdas.items() if k != "pinn")
     if "pinn" in perdas:
@@ -123,6 +232,7 @@ def avaliar_validacao(dataset):
 if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\n[AMBIENTE] Dispositivo de processamento selecionado: {device}", flush=True)
+    rng = np.random.default_rng(cfg.SEMENTE)
 
     # --------------------------------------------------------------------------
     # 2.1 PLANO DO DoE E LOCALIZAÇÃO DOS .sr3
@@ -158,9 +268,9 @@ if __name__ == "__main__":
                           "Rode a etapa 1, simule os decks no CMG e confira ARQUIVO_PLANO_DOE/PASTA_DOE.")
 
     # --------------------------------------------------------------------------
-    # 2.2 GEOLOGIA BASE, GEOMETRIA, MÁSCARA E HORIZONTE TEMPORAL
+    # 2.2 GEOLOGIA BASE, GEOMETRIA, MÁSCARA E POÇOS
     # --------------------------------------------------------------------------
-    iniciar_etapa("ETAPA 2.2", "Arrays estáticos do deck, geometria e máscara do .sr3")
+    iniciar_etapa("ETAPA 2.2", "Arrays estáticos do deck, geometria, máscara do .sr3 e poços")
     try:
         deck = CMGDeck(cfg.DECK_BASE, verbose=False)
         ni, nj, nk = deck.ni, deck.nj, deck.nk
@@ -168,34 +278,58 @@ if __name__ == "__main__":
         leitor_ref = LeitorSR3(conjuntos["TREINO"][0]["sr3"], ni, nj, nk)
         mascara_np = leitor_ref.mascara_3d().astype(np.float32)
         geometria = leitor_ref.geometria()
+        mascara_pocos = deck.mascara_pocos(dilatar=1)
         data_inicial = data_cmg_para_datetime(leitor_ref.data_master[min(leitor_ref.data_master)])
         print(f" -> Blocos ativos (ICSTPS do .sr3): {leitor_ref.n_ativos} de {ni * nj * nk}", flush=True)
+        print(f" -> Blocos com poço excluídos da PDE: {int((mascara_pocos & (mascara_np > 0)).sum())}", flush=True)
         concluir_etapa("ETAPA 2.2", f"Data inicial da simulação: {data_inicial:%d/%m/%Y}")
     except Exception as e:
         tratar_erro_etapa("ETAPA 2.2 (Geologia, Geometria e Máscara)", e,
                           "O deck base precisa ter a mesma malha dos cenários simulados.")
 
     # --------------------------------------------------------------------------
-    # 2.3 DATASETS (CARREGAMENTO SOB DEMANDA) E ESCALAS DE NORMALIZAÇÃO
+    # 2.3 DATASETS, HORIZONTES E ESCALAS DE NORMALIZAÇÃO
     # --------------------------------------------------------------------------
-    iniciar_etapa("ETAPA 2.3", "Indexação dos .sr3 e cálculo das escalas de normalização")
+    iniciar_etapa("ETAPA 2.3", "Indexação dos .sr3, horizontes temporais e escalas de normalização")
     try:
         normalizador = NormalizadorEntradas(cfg.CONFIG_INCERTEZAS)
+        sampler = CustomLHSSampler(cfg.CONFIG_INCERTEZAS, seed=cfg.SEMENTE)
         nomes_series = list(cfg.SERIES_ESCALARES)
         ds_treino = DatasetSimulacoesCMG(conjuntos["TREINO"], cfg.PROPRIEDADES_MALHA, cfg.SERIES_ESCALARES,
                                          ni, nj, nk, normalizador)
-        horizonte_dias = ds_treino.horizonte_dias
+        horizonte_dados_dias = ds_treino.horizonte_dados_dias
+        horizonte_fisica_dias = horizonte_dados_dias
+        if HORIZONTE_FISICA_ATE:
+            data_fis = datetime.strptime(HORIZONTE_FISICA_ATE, "%Y-%m-%d")
+            horizonte_fisica_dias = max(horizonte_dados_dias, (data_fis - data_inicial).total_seconds() / 86400.0)
+        horizonte_norm_dias = horizonte_fisica_dias
+        t_dados_norm = horizonte_dados_dias / horizonte_norm_dias
+        ds_treino.horizonte_dias = horizonte_norm_dias
         ds_val = (DatasetSimulacoesCMG(conjuntos["VALIDACAO_CEGA"], cfg.PROPRIEDADES_MALHA, cfg.SERIES_ESCALARES,
-                                       ni, nj, nk, normalizador, horizonte_dias)
+                                       ni, nj, nk, normalizador, horizonte_norm_dias)
                   if conjuntos["VALIDACAO_CEGA"] else ds_treino)
         escalas, escalas_series = estimar_escalas(ds_treino, mascara_np, semente=cfg.SEMENTE)
         ds_treino.definir_escalas(escalas, escalas_series)
         ds_val.definir_escalas(escalas, escalas_series)
+
+        crit = cfg.CRITERIO_IPCC
+        usados = crit["retido"] + [crit["injetado"]] + ([crit["produzido"]] if crit.get("produzido") else [])
+        papeis = None
+        if all(n in nomes_series for n in usados):
+            papeis = {"retido": [nomes_series.index(n) for n in crit["retido"]],
+                      "injetado": nomes_series.index(crit["injetado"]),
+                      "produzido": nomes_series.index(crit["produzido"]) if crit.get("produzido") else None}
+        else:
+            aviso("CRITERIO_IPCC usa séries fora de SERIES_ESCALARES: sem física nas séries escalares.")
+
         print(" -> Escalas dos canais: " + ", ".join(
             f"{p}={s:.4g}" for p, s in zip(cfg.PROPRIEDADES_MALHA, escalas)), flush=True)
         print(" -> Escalas das séries: " + ", ".join(
             f"{n}={s:.4g}" for n, s in zip(nomes_series, escalas_series)), flush=True)
-        print(f" -> Horizonte temporal dos .sr3: {horizonte_dias:g} dias", flush=True)
+        print(f" -> Horizonte dos dados (.sr3): {horizonte_dados_dias:g} dias", flush=True)
+        if horizonte_fisica_dias > horizonte_dados_dias:
+            print(f" -> Horizonte da física (colocação): {horizonte_fisica_dias:g} dias "
+                  f"(até {HORIZONTE_FISICA_ATE}, operação depois dos dados: {OPERACAO_POS})", flush=True)
         loader = DataLoader(ds_treino, batch_size=cfg.TAMANHO_LOTE, shuffle=True)
         concluir_etapa("ETAPA 2.3", f"{len(ds_treino)} snapshots de treino e {len(ds_val)} de validação.")
     except Exception as e:
@@ -216,8 +350,9 @@ if __name__ == "__main__":
             n_incertezas=len(nomes_inc), n_ativos=leitor_ref.n_ativos, latent_dim=cfg.LATENT_DIM).to(device)
         model_ae.escalas.copy_(torch.as_tensor(escalas))
         model_ae.escalas_series.copy_(torch.as_tensor(escalas_series))
-        surrogate = UniversalLatentSurrogate(len(nomes_inc), model_ae.latent_dim).to(device)
-        pinn = CMG_GEM_3D_PINN_Loss(cfg.PROPRIEDADES_MALHA, geometria, mascara_np).to(device)
+        surrogate = UniversalLatentSurrogate(len(nomes_inc), model_ae.latent_dim,
+                                             razao_horizonte=horizonte_norm_dias / horizonte_dados_dias).to(device)
+        pinn = CMG_GEM_3D_PINN_Loss(cfg.PROPRIEDADES_MALHA, geometria, mascara_np, mascara_pocos).to(device)
         otimizador = torch.optim.AdamW(list(model_ae.parameters()) + list(surrogate.parameters()),
                                        lr=cfg.TAXA_APRENDIZADO, weight_decay=1e-4)
         agendador = torch.optim.lr_scheduler.CosineAnnealingLR(otimizador, T_max=max(cfg.EPOCAS, 1))
@@ -229,7 +364,7 @@ if __name__ == "__main__":
     # --------------------------------------------------------------------------
     # 2.5 TREINAMENTO COM VALIDAÇÃO CEGA E MELHOR CHECKPOINT
     # --------------------------------------------------------------------------
-    iniciar_etapa("ETAPA 2.5", "Treinamento híbrido (dados CMG + PINN) com validação cega")
+    iniciar_etapa("ETAPA 2.5", "Treinamento híbrido (dados CMG + PINN + colocação) com validação cega")
     try:
         melhor, melhor_estado, historico = float("inf"), None, []
         for epoca in range(cfg.EPOCAS):
@@ -244,7 +379,7 @@ if __name__ == "__main__":
             agendador.step()
             val = avaliar_validacao(ds_val)
             historico.append({"epoca": epoca + 1, "perda_treino": soma / n_lotes, "perda_val": val["perda"],
-                              "peso_pinn": peso_pinn(epoca)})
+                              "peso_pinn": peso_pinn(epoca), **{f"pinn_{k}": v for k, v in pinn_ult.items()}})
             print(f" -> Época {epoca + 1:03d}/{cfg.EPOCAS} | treino={soma / n_lotes:.5f} | "
                   f"validação={val['perda']:.5f} | " +
                   " ".join(f"{k}={v:.4f}" for k, v in partes_ult.items()) +
@@ -259,7 +394,7 @@ if __name__ == "__main__":
         concluir_etapa("ETAPA 2.5", f"Melhor perda de validação: {melhor:.5f}")
     except Exception as e:
         tratar_erro_etapa("ETAPA 2.5 (Treinamento)", e,
-                          "Reduza TAMANHO_LOTE ou TAXA_APRENDIZADO; verifique NaN nos .sr3.")
+                          "Reduza TAMANHO_LOTE, N_COLOCACAO_POR_LOTE ou TAXA_APRENDIZADO; verifique NaN nos .sr3.")
 
     # --------------------------------------------------------------------------
     # 2.6 RELATÓRIO DE VALIDAÇÃO CEGA E SALVAMENTO DO ROM
@@ -290,7 +425,11 @@ if __name__ == "__main__":
             "series_config": cfg.SERIES_ESCALARES,
             "dimensoes": (ni, nj, nk),
             "data_inicial": data_inicial.isoformat(),
-            "horizonte_dias": horizonte_dias,
+            "horizonte_dias": horizonte_dados_dias,
+            "horizonte_dados_dias": horizonte_dados_dias,
+            "horizonte_fisica_dias": horizonte_fisica_dias,
+            "horizonte_normalizacao_dias": horizonte_norm_dias,
+            "operacao_pos_horizonte": OPERACAO_POS,
             "mascara_ativa": torch.as_tensor(mascara_np > 0),
             "mascara_falhas": torch.as_tensor(mascara_falhas & (mascara_np > 0)),
             "metricas_validacao": {"rmse_canais": val["rmse_canais"].tolist(),

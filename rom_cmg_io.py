@@ -66,6 +66,14 @@ def _formatar(valor):
     return f"{valor:.10g}"
 
 
+def _faixa(token):
+    """'12' -> [12]; '3:7' -> [3..7]; outro -> None (índices 1-based do CMG)."""
+    a, sep, b = token.partition(":")
+    if a.isdigit() and (not sep or b.isdigit()):
+        return list(range(int(a), int(b or a) + 1))
+    return None
+
+
 def _substituir_numeros(codigo, funcao, maximo=None):
     """Aplica `funcao` aos números fora de aspas (no máximo `maximo` números)."""
     partes, pos, feitos = [], 0, 0
@@ -178,6 +186,7 @@ class CMGDeck:
         self.includes = []           # includes do deck principal
         self._cache_includes = {}
         self.injetores, self.produtores = [], []
+        self.perforacoes = {}        # poço -> [(i, j, k)] 0-based
         self.props_outsrf = []
         self.data_inicial = None
         self.tempos_cartoes_dias = []
@@ -280,12 +289,23 @@ class CMGDeck:
                 self.includes.append(info)
 
         apos_run = False
+        poco_perf = None
         for _, _, linha in self.linhas_expandidas():
             tk = _tokens(linha)
             if not tk:
                 continue
             k = _kw(tk[0])
-            if k == "OUTSRF" and len(tk) > 2 and _kw(tk[1]) == "GRID":
+            if poco_perf is not None:
+                faixas = [_faixa(t) for t in tk[:3]] if len(tk) >= 3 else [None]
+                if all(f is not None for f in faixas):
+                    celulas = self.perforacoes.setdefault(poco_perf, [])
+                    celulas += [(i - 1, j - 1, kk - 1) for i in faixas[0] for j in faixas[1] for kk in faixas[2]]
+                    continue
+                poco_perf = None
+            if k == "PERF":
+                nomes = [_sem_aspas(t) for t in tk[1:] if _eh_nome(t)]
+                poco_perf = nomes[0] if nomes else None
+            elif k == "OUTSRF" and len(tk) > 2 and _kw(tk[1]) == "GRID":
                 self.props_outsrf = [_kw(t) for t in tk[2:] if _kw(t) != "NONE"]
             elif k in ("INJECTOR", "PRODUCER"):
                 lista = self.injetores if k == "INJECTOR" else self.produtores
@@ -310,6 +330,22 @@ class CMGDeck:
             raise ValueError("Nenhum cartão DATE/TIME encontrado após *RUN: não há como definir o horizonte.")
         self.horizonte_dias = float(max(self.tempos_cartoes_dias))
 
+    def mascara_pocos(self, pocos=None, dilatar=1):
+        """Blocos perfurados (e vizinhos até `dilatar` blocos) dos poços indicados (padrão: todos)."""
+        m = np.zeros((self.ni, self.nj, self.nk), dtype=bool)
+        for poco, celulas in self.perforacoes.items():
+            if pocos is not None and poco not in pocos:
+                continue
+            for i, j, k in celulas:
+                if 0 <= i < self.ni and 0 <= j < self.nj and 0 <= k < self.nk:
+                    m[max(i - dilatar, 0):i + dilatar + 1, max(j - dilatar, 0):j + dilatar + 1,
+                      max(k - dilatar, 0):k + dilatar + 1] = True
+        return m
+
+    def datas_extensao(self, estender_ate, passo_anos=1.0):
+        """Datas que a etapa 1 acrescenta ao cronograma ao estender o horizonte."""
+        return self._datas_extensao(estender_ate, passo_anos)
+
     @property
     def data_final(self):
         if self.data_inicial is None:
@@ -331,6 +367,8 @@ class CMGDeck:
               ", ".join(f"{n}={v['multiplicador']:.3g}" for n, v in self.falhas.items()), flush=True)
         print(f" -> Injetores ({len(self.injetores):>2})          : {', '.join(self.injetores)}", flush=True)
         print(f" -> Produtores ({len(self.produtores):>2})         : {', '.join(self.produtores)}", flush=True)
+        print(f" -> Perfurações (PERF)     : {sum(len(c) for c in self.perforacoes.values())} blocos "
+              f"em {len(self.perforacoes)} poços", flush=True)
         print(f" -> *OUTSRF *GRID atual    : {self.props_outsrf or 'NONE'}", flush=True)
         if self.data_inicial:
             print(f" -> Horizonte              : {self.data_inicial:%d/%m/%Y} -> {self.data_final:%d/%m/%Y} "
