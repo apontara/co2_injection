@@ -15,15 +15,21 @@ A física é imposta em dois lugares:
   - nos snapshots do CMG (junto com os dados);
   - em pontos de colocação: cenários e instantes sorteados, inclusive depois do fim das
     simulações (HORIZONTE_FISICA_ATE), onde só a física restringe o modelo.
+
+Salvamento automático (SALVAMENTO_AUTOMATICO): ao fim de cada época (no máximo uma vez por minuto)
+o estado completo do treino vai para <ARQUIVO_ROM>_autosave.pt. Se o treino for interrompido
+(queda de energia, reinício do Windows...), a próxima execução continua de onde parou, desde que
+os dados e a arquitetura sejam os mesmos. Use `--do-zero` para descartar o salvamento.
 """
 
-from rom_utils import (aviso, carregar_config, concluir_etapa, configurar_console, iniciar_etapa,
-                       tratar_erro_etapa)
+from rom_utils import (aviso, carregar_config, concluir_etapa, configurar_console, iniciar_etapa, progresso,
+                       salvar_atomico, tratar_erro_etapa)
 
 configurar_console()
 iniciar_etapa("ETAPA 2.0", "Importação de bibliotecas e leitura da configuração")
 try:
     import os
+    import sys
     import time
     from datetime import datetime
 
@@ -66,6 +72,8 @@ try:
         PACIENCIA = getattr(cfg, "PACIENCIA_PARADA", 8)
     POD_ENERGIA = float(getattr(cfg, "POD_ENERGIA", 0.999))
     POD_MAX_MODOS = int(getattr(cfg, "POD_MAX_MODOS", 64))
+    SALVAMENTO_AUTOMATICO = bool(getattr(cfg, "SALVAMENTO_AUTOMATICO", True))
+    ARQUIVO_AUTOSAVE = os.path.splitext(cfg.ARQUIVO_ROM)[0] + "_autosave.pt"
     concluir_etapa("ETAPA 2.0", f"PyTorch {torch.__version__} | arquitetura: {ARQUITETURA}")
 except Exception as e:
     tratar_erro_etapa("ETAPA 2.0 (Importação/Configuração)", e,
@@ -373,6 +381,51 @@ def dados_pod(ds, x=None):
     return {"params_fis": p_fis, "params_n": p_n, "t": t, "series": s, "z": torch.cat(z), "trunc": torch.cat(trunc)}
 
 
+def na_cpu(obj):
+    """Cópia na CPU de tensores soltos, dicts e tuplas (para salvar e reabrir em outra máquina)."""
+    if torch.is_tensor(obj):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {k: na_cpu(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return type(obj)(na_cpu(v) for v in obj)
+    return obj
+
+
+def carregar_autosave(assinatura):
+    """Estado salvo de um treino interrompido, se existir e for deste mesmo estudo; senão None."""
+    if "--do-zero" in sys.argv and os.path.isfile(ARQUIVO_AUTOSAVE):
+        os.remove(ARQUIVO_AUTOSAVE)
+        print(" -> Salvamento automático anterior descartado (--do-zero).", flush=True)
+    if not SALVAMENTO_AUTOMATICO or not os.path.isfile(ARQUIVO_AUTOSAVE):
+        return None
+    try:
+        salvo = torch.load(ARQUIVO_AUTOSAVE, map_location="cpu", weights_only=False)
+    except Exception as e:
+        aviso(f"Salvamento automático ilegível ({e}); o treino começa do zero.")
+        return None
+    diferentes = [k for k in assinatura if salvo.get("assinatura", {}).get(k) != assinatura[k]]
+    if diferentes:
+        aviso(f"O salvamento automático é de outra configuração (mudou: {diferentes}); o treino começa do zero.")
+        return None
+    print(f" -> Retomando o treino salvo em {salvo['salvo_em'][:16].replace('T', ' ')}: "
+          f"época {salvo['epoca'] + 1} de {N_EPOCAS}.", flush=True)
+    return salvo
+
+
+def salvar_autosave(assinatura, proxima_epoca, estado_treino):
+    pacote = {"assinatura": assinatura, "epoca": proxima_epoca, "salvo_em": datetime.now().isoformat(),
+              "ae_args": model_ae.args, "ae_estado": na_cpu(model_ae.state_dict()),
+              "sur_estado": na_cpu(surrogate.state_dict()), "otimizador": na_cpu(otimizador.state_dict()),
+              "agendador": agendador.state_dict(), "rng": rng.bit_generator.state,
+              "torch_rng": torch.get_rng_state(), "contador_fisica": contador_fisica,
+              **na_cpu(estado_treino)}
+    if ARQUITETURA == "pod":
+        pacote.update(dados_treino=na_cpu(dados_treino), energias_pod=energias_pod,
+                      dados_val=None if dados_val is dados_treino else na_cpu(dados_val))
+    salvar_atomico(lambda c: torch.save(pacote, c), ARQUIVO_AUTOSAVE)
+
+
 def subconjunto_validacao(ds, maximo):
     """Validação a cada época em até `maximo` snapshots espaçados; a completa fica para o final."""
     if not maximo or len(ds) <= int(maximo):
@@ -496,6 +549,14 @@ if __name__ == "__main__":
             print(f" -> Validação a cada época em {len(ds_val_epoca)} de {len(ds_val)} snapshots "
                   "(a completa roda no final).", flush=True)
         loader = DataLoader(ds_treino, batch_size=LOTE, shuffle=True, pin_memory=device.type == "cuda")
+        assinatura = {"arquitetura": ARQUITETURA, "grid_props": list(cfg.PROPRIEDADES_MALHA),
+                      "series": nomes_series, "incertezas": nomes_inc,
+                      "ids_treino": [r["id"] for r in conjuntos["TREINO"]],
+                      "ids_validacao": [r["id"] for r in conjuntos["VALIDACAO_CEGA"]],
+                      "horizonte_norm_dias": round(horizonte_norm_dias, 3),
+                      "modelo": (POD_ENERGIA, POD_MAX_MODOS) if ARQUITETURA == "pod" else cfg.LATENT_DIM}
+        salvo = carregar_autosave(assinatura)
+        progresso(0.03, "dados indexados")
         concluir_etapa("ETAPA 2.3", f"{len(ds_treino)} snapshots de treino e {len(ds_val)} de validação.")
     except Exception as e:
         tratar_erro_etapa("ETAPA 2.3 (Dataset)", e,
@@ -512,10 +573,18 @@ if __name__ == "__main__":
         construtor = ConstrutorEstaticos(arrays_base, geometria["profundidade"], mascara_np,
                                          cfg.CONFIG_INCERTEZAS).to(device)
         energias_pod = None
-        if ARQUITETURA == "pod":
+        if ARQUITETURA == "pod" and salvo is not None:
+            # A base e os coeficientes já estão no salvamento: não é preciso reler os .sr3 nem refazer a SVD
+            model_ae = ROMPOD(**salvo["ae_args"]).to(device)
+            energias_pod = salvo["energias_pod"]
+            dados_treino = {k: v.to(device) for k, v in salvo["dados_treino"].items()}
+            dados_val = (dados_treino if salvo["dados_val"] is None
+                         else {k: v.to(device) for k, v in salvo["dados_val"].items()})
+        elif ARQUITETURA == "pod":
             t0 = time.perf_counter()
             print(f" -> Lendo os blocos ativos dos {len(ds_treino)} snapshots de treino...", flush=True)
-            x_treino = ds_treino.matriz_ativos()
+            x_treino = ds_treino.matriz_ativos(
+                ao_progredir=lambda f: progresso(0.03 + 0.06 * f, "lendo os snapshots de treino"))
             print(f"    leitura em {time.perf_counter() - t0:.0f} s; SVD (método dos snapshots)...", flush=True)
             media, modos, energias_pod = ajustar_pod(x_treino, POD_ENERGIA, POD_MAX_MODOS, device)
             model_ae = ROMPOD(ni, nj, nk, cfg.PROPRIEDADES_MALHA, len(nomes_series), leitor_ref.n_ativos,
@@ -540,6 +609,15 @@ if __name__ == "__main__":
         otimizador = torch.optim.AdamW(list(model_ae.parameters()) + list(surrogate.parameters()),
                                        lr=cfg.TAXA_APRENDIZADO, weight_decay=1e-4)
         agendador = torch.optim.lr_scheduler.CosineAnnealingLR(otimizador, T_max=max(N_EPOCAS, 1))
+        if salvo is not None:
+            model_ae.load_state_dict(salvo["ae_estado"])
+            surrogate.load_state_dict(salvo["sur_estado"])
+            otimizador.load_state_dict(salvo["otimizador"])
+            agendador.load_state_dict(salvo["agendador"])
+            agendador.T_max = max(N_EPOCAS, 1)       # o número de épocas pode ter mudado desde o salvamento
+            rng.bit_generator.state = salvo["rng"]
+            torch.set_rng_state(salvo["torch_rng"])
+            contador_fisica = salvo["contador_fisica"]
         concluir_etapa("ETAPA 2.4")
     except Exception as e:
         tratar_erro_etapa("ETAPA 2.4 (Instanciação das Redes)", e,
@@ -560,8 +638,19 @@ if __name__ == "__main__":
         if PACIENCIA:
             print(f" -> Parada antecipada: {PACIENCIA} épocas sem melhora na validação.", flush=True)
         melhor, melhor_epoca, melhor_estado, historico, sem_melhora = float("inf"), 0, None, [], 0
-        inicio_treino = time.perf_counter()
-        for epoca in range(N_EPOCAS):
+        epoca_inicial = 0
+        if salvo is not None:
+            epoca_inicial = salvo["epoca"]
+            melhor, melhor_epoca, melhor_estado = salvo["melhor"], salvo["melhor_epoca"], salvo["melhor_estado"]
+            historico, sem_melhora = salvo["historico"], salvo["sem_melhora"]
+            del salvo
+        if SALVAMENTO_AUTOMATICO:
+            print(f" -> Salvamento automático a cada época em: {ARQUIVO_AUTOSAVE}", flush=True)
+        # progresso: preparação até 'inicio_prog' (a leitura do POD pesa), épocas até 98%, salvamento no fim
+        inicio_prog = 0.10 if ARQUITETURA == "pod" else 0.03
+        lotes_por_epoca = (-(-dados_treino["z"].shape[0] // LOTE)) if ARQUITETURA == "pod" else len(loader)
+        inicio_treino, ultimo_salvamento = time.perf_counter(), 0.0
+        for epoca in range(epoca_inicial, N_EPOCAS):
             t0 = time.perf_counter()
             model_ae.train()
             surrogate.train()
@@ -571,6 +660,8 @@ if __name__ == "__main__":
                 pinn_ult = p_pinn or pinn_ult
                 soma += perda
                 n_lotes += 1
+                progresso(inicio_prog + (0.98 - inicio_prog) * (epoca + n_lotes / lotes_por_epoca) / N_EPOCAS,
+                          f"época {epoca + 1} de {N_EPOCAS}, lote {n_lotes} de {lotes_por_epoca}")
             agendador.step()
             val = validar()
             duracao = time.perf_counter() - t0
@@ -582,18 +673,24 @@ if __name__ == "__main__":
                   " ".join(f"{k}={v:.4f}" for k, v in partes_ult.items()) +
                   (" | PINN[" + " ".join(f"{k}={v:.3g}" for k, v in pinn_ult.items()) + "]" if pinn_ult else ""),
                   flush=True)
-            if epoca < inicio_selecao:
-                continue
-            if val["perda"] < melhor:
-                melhor, melhor_epoca, sem_melhora = val["perda"], epoca + 1, 0
-                melhor_estado = ({k: v.clone() for k, v in model_ae.state_dict().items()},
-                                 {k: v.clone() for k, v in surrogate.state_dict().items()})
-            else:
-                sem_melhora += 1
-                if PACIENCIA and sem_melhora >= int(PACIENCIA):
-                    print(f" -> Parada antecipada na época {epoca + 1}: {sem_melhora} épocas sem melhora "
-                          f"(melhor: época {melhor_epoca}).", flush=True)
-                    break
+            parar = False
+            if epoca >= inicio_selecao:
+                if val["perda"] < melhor:
+                    melhor, melhor_epoca, sem_melhora = val["perda"], epoca + 1, 0
+                    melhor_estado = ({k: v.clone() for k, v in model_ae.state_dict().items()},
+                                     {k: v.clone() for k, v in surrogate.state_dict().items()})
+                else:
+                    sem_melhora += 1
+                    parar = bool(PACIENCIA) and sem_melhora >= int(PACIENCIA)
+            if parar:
+                print(f" -> Parada antecipada na época {epoca + 1}: {sem_melhora} épocas sem melhora "
+                      f"(melhor: época {melhor_epoca}).", flush=True)
+                break
+            if SALVAMENTO_AUTOMATICO and (time.perf_counter() - ultimo_salvamento >= 60 or epoca + 1 == N_EPOCAS):
+                salvar_autosave(assinatura, epoca + 1, {
+                    "melhor": melhor, "melhor_epoca": melhor_epoca, "melhor_estado": melhor_estado,
+                    "historico": historico, "sem_melhora": sem_melhora})
+                ultimo_salvamento = time.perf_counter()
         if melhor_estado is not None:
             model_ae.load_state_dict(melhor_estado[0])
             surrogate.load_state_dict(melhor_estado[1])
@@ -653,6 +750,9 @@ if __name__ == "__main__":
             "ids_treino": [r["id"] for r in conjuntos["TREINO"]],
             "ids_validacao": [r["id"] for r in conjuntos["VALIDACAO_CEGA"]],
         })
+        if os.path.isfile(ARQUIVO_AUTOSAVE):
+            os.remove(ARQUIVO_AUTOSAVE)   # treino concluído: o .pt final substitui o salvamento automático
+        progresso(1.0, "ROM salvo")
         concluir_etapa("ETAPA 2.6")
     except Exception as e:
         tratar_erro_etapa("ETAPA 2.6 (Validação e Salvamento)", e,

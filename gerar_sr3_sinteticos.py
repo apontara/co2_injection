@@ -36,7 +36,7 @@ import numpy as np
 import pandas as pd
 
 from rom_cmg_io import CMGDeck
-from rom_utils import aviso, carregar_config, configurar_console
+from rom_utils import aviso, carregar_config, configurar_console, progresso
 
 MARCA = "SINTETICO_ROM"
 COMPONENTES_PADRAO = ["CO2", "N2 toCH4", "C2HtoNC5", "C6ttoC19", "C29toC63", "WATER"]
@@ -196,6 +196,7 @@ def main():
     # ------------------------------------------------------------------ escrita
     os.makedirs(saida, exist_ok=True)
     avisados = set()
+    n_feitos = 0
     for _, linha in plano.iterrows():
         sid = linha["ID_Simulacao"]
         destino = os.path.join(saida, sid, f"{sid}.sr3")
@@ -207,6 +208,7 @@ def main():
                 continue
             if not args.sobrescrever:
                 print(f" -> {sid}: já existe (use --sobrescrever para regravar)", flush=True)
+                n_feitos += 1
                 continue
         os.makedirs(os.path.dirname(destino), exist_ok=True)
 
@@ -240,7 +242,8 @@ def main():
         series = {"injetado": injetado, "produzido": produzido, **fases}
         gas_ref = 0.6 * 0.75 * 5.0e7 * horizonte
 
-        with h5py.File(destino, "w") as f:
+        # Grava em .parcial e renomeia: um .sr3 interrompido no meio nunca passa por pronto
+        with h5py.File(destino + ".parcial", "w") as f:
             f.attrs["Simulator Name"] = MARCA
             f.attrs["Title 1"] = f"Cenario sintetico {sid}"
             f["General/ComponentTable"] = np.array([(c.encode(),) for c in comps], dtype=[("Name", "S20")])
@@ -295,7 +298,10 @@ def main():
                 f[f"{base}/Variables"] = np.array([v.encode() for v in variaveis])
                 f[f"{base}/Origins"] = np.array([o.encode() for o in origens])
                 f[f"{base}/Timesteps"] = np.arange(len(dias), dtype=np.uint32)
+        os.replace(destino + ".parcial", destino)
         print(f" -> {sid} ({linha['Conjunto_DoE']}): {destino}", flush=True)
+        n_feitos += 1
+        progresso(n_feitos / len(plano), f"{sid} gravado")
 
     # ------------------------------------------------------------------ plano e config do teste
     plano_saida = os.path.join(saida, "plano_simulacoes_lhs_doe.xlsx")

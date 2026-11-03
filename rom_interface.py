@@ -66,6 +66,7 @@ class Estudo:
     """Uma pasta de trabalho: config da interface, estado, logs, DoE e resultados."""
     NOME_CONFIG = "config_estudo_gui.py"
     NOME_ESTADO = "estado_gui.json"
+    NOME_CONFIG_SINTETICO = "config_sintetico_gui.py"
 
     def __init__(self, pasta):
         self.pasta = os.path.abspath(pasta)
@@ -104,10 +105,32 @@ class Estudo:
         return os.path.join(self.pasta_sintetica, "config_teste_sintetico.py")
 
     def config_ativo(self):
-        """Config usado nas etapas 2 e 3: o do estudo ou o dos .sr3 sintéticos."""
-        if self.estado.get("fonte_sr3") == "sintetico" and os.path.isfile(self.config_sintetico):
-            return self.config_sintetico
-        return self.arquivo_config
+        """
+        Config usado nas etapas 2 e 3: o do estudo ou, com .sr3 sintéticos, um config da interface que
+        herda o do estudo e só troca as pastas. Não se usa o config_teste_sintetico.py do gerador:
+        ele herda o config com que os sintéticos foram gerados (às vezes o config_estudo.py do
+        projeto), e o que se muda na interface (épocas, realizações...) seria ignorado.
+        """
+        plano = os.path.join(self.pasta_sintetica, "plano_simulacoes_lhs_doe.xlsx")
+        if self.estado.get("fonte_sr3") != "sintetico" or not os.path.isfile(plano):
+            return self.arquivo_config
+        caminho = os.path.join(self.pasta, self.NOME_CONFIG_SINTETICO)
+        texto = ("# Gerado pela interface: o config do estudo com as pastas dos .sr3 sintéticos.\n"
+                 "import os\nimport runpy\n\n"
+                 f"globals().update({{k: v for k, v in runpy.run_path(r\"{self.arquivo_config}\").items() "
+                 "if k.isupper()})\n"
+                 f"PASTA_DOE = r\"{self.pasta_sintetica}\"\n"
+                 "ARQUIVO_PLANO_DOE = os.path.join(PASTA_DOE, \"plano_simulacoes_lhs_doe.xlsx\")\n"
+                 "ARQUIVO_ROM = os.path.join(PASTA_DOE, \"rom_sintetico.pt\")\n"
+                 "PASTA_RESULTADOS = os.path.join(PASTA_DOE, \"resultados_monte_carlo\")\n")
+        atual = None
+        if os.path.isfile(caminho):
+            with open(caminho, encoding="utf-8") as f:
+                atual = f.read()
+        if atual != texto:
+            with open(caminho, "w", encoding="utf-8") as f:
+                f.write(texto)
+        return caminho
 
     def cfg_ativo(self):
         return ler_config(self.config_ativo())
@@ -262,13 +285,21 @@ def ids_do_plano(cfg):
 
 def status_sr3(cfg):
     """DataFrame com o .sr3 esperado de cada cenário do plano e se ele existe."""
-    from rom_cmg_io import localizar_sr3
     plano = ids_do_plano(cfg)
     if plano is None:
         return None
+    # Uma varredura só da pasta (a mesma regra de localizar_sr3: primeiro <ID>/<ID>.sr3, depois qualquer subpasta)
+    achados = {}
+    if os.path.isdir(cfg["PASTA_DOE"]):
+        for raiz, _, arquivos in os.walk(cfg["PASTA_DOE"]):
+            for arq in arquivos:
+                if arq.lower().endswith(".sr3"):
+                    achados.setdefault(arq[:-4].upper(), os.path.join(raiz, arq))
     linhas = []
     for _, r in plano.iterrows():
-        caminho = localizar_sr3(cfg["PASTA_DOE"], r["ID_Simulacao"]) if os.path.isdir(cfg["PASTA_DOE"]) else None
+        sid = r["ID_Simulacao"]
+        direto = os.path.join(cfg["PASTA_DOE"], sid, f"{sid}.sr3")
+        caminho = direto if os.path.isfile(direto) else achados.get(str(sid).upper())
         linhas.append({"ID_Simulacao": r["ID_Simulacao"], "Conjunto": r["Conjunto_DoE"],
                        "Encontrado": caminho is not None,
                        "Arquivo": caminho or os.path.join(cfg["PASTA_DOE"], r["ID_Simulacao"], f"{r['ID_Simulacao']}.sr3")})
@@ -437,6 +468,46 @@ def ler_log(caminho, max_linhas=400):
     return "".join(linhas[-max_linhas:])
 
 
+def sem_linhas_de_progresso(texto):
+    """O log sem as linhas '[PROGRESSO]' (elas viram a barra, não precisam aparecer no texto)."""
+    return "".join(l for l in texto.splitlines(keepends=True) if not l.startswith("[PROGRESSO]"))
+
+
+def tempo_restante(fracao, decorrido_s):
+    """Estimativa do tempo que falta, pela taxa média até agora; None no começo (estimativa instável)."""
+    if fracao < 0.02 or decorrido_s < 20 or fracao >= 1.0:
+        return None
+    return decorrido_s * (1.0 - fracao) / fracao
+
+
+def info_autosave_treino(cfg):
+    """(época salva, total, data) do salvamento automático do treino, ou None."""
+    caminho = os.path.splitext(cfg.get("ARQUIVO_ROM", ""))[0] + "_autosave.pt"
+    if not os.path.isfile(caminho):
+        return None
+    try:
+        import torch
+        salvo = torch.load(caminho, map_location="cpu", weights_only=False)
+        return {"caminho": caminho, "epoca": int(salvo["epoca"]), "salvo_em": salvo["salvo_em"],
+                "arquitetura": salvo["assinatura"]["arquitetura"]}
+    except Exception:
+        return None
+
+
+def info_autosave_mc(cfg):
+    """Seções já salvas do Monte Carlo interrompido, ou None."""
+    caminho = os.path.join(cfg.get("PASTA_RESULTADOS", ""), "autosave_etapa3.pkl")
+    if not os.path.isfile(caminho):
+        return None
+    try:
+        import pickle
+        with open(caminho, "rb") as f:
+            salvo = pickle.load(f)
+        return {"caminho": caminho, "secoes": sorted(salvo["secoes"]), "salvo_em": salvo["salvo_em"]}
+    except Exception:
+        return None
+
+
 def situacao_log(texto, chave, ativa):
     """'executando' | 'concluida' | 'erro' | 'interrompida'."""
     if ativa:
@@ -449,7 +520,11 @@ def situacao_log(texto, chave, ativa):
 
 
 def progresso_log(texto, chave):
-    """Fração concluída estimada a partir do log (0 a 1) e um rótulo."""
+    """Fração concluída (0 a 1) e um rótulo: a última linha '[PROGRESSO] x% | texto' dos scripts."""
+    linhas = re.findall(r"\[PROGRESSO\] ([\d.]+)% \| ([^\n]*)", texto)
+    if linhas:
+        pct, rotulo = linhas[-1]
+        return float(pct) / 100.0, rotulo.strip()
     if chave == "etapa2":
         epocas = re.findall(r"Época (\d+)/(\d+)", texto)
         if epocas:

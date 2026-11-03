@@ -11,7 +11,7 @@ Depois desta etapa o usuário roda todos os .dat no CMG (cada um na própria pas
 e segue para a etapa 2, que lê os .sr3 gerados.
 """
 
-from rom_utils import (carregar_config, concluir_etapa, configurar_console, iniciar_etapa,
+from rom_utils import (carregar_config, concluir_etapa, configurar_console, iniciar_etapa, progresso,
                        tratar_erro_etapa)
 
 configurar_console()
@@ -118,6 +118,7 @@ if __name__ == "__main__":
                 os.path.splitext(caminho_dat)[0] + ".sr3", cfg.PASTA_DOE)
             linhas.append(registro)
             print(f" -> {id_sim} ({conjunto:<14}) -> {registro['Arquivo_DAT']}", flush=True)
+            progresso(0.1 + 0.85 * (idx + 1) / len(todos), f"{id_sim} gerado")
 
         exportar_plano_excel(cfg.ARQUIVO_PLANO_DOE, linhas, cfg.CONFIG_INCERTEZAS, deck)
         concluir_etapa("ETAPA 1.3", f"{len(linhas)} decks gerados em '{cfg.PASTA_DOE}'.")

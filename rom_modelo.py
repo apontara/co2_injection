@@ -257,9 +257,12 @@ class ROMPOD(nn.Module):
     def encode(self, dyn_norm, static_norm=None):
         return self.encode_ativos(dyn_norm.flatten(2)[:, :, self.indices])
 
-    def decode_ativos(self, z):
+    def decode_ativos(self, z, linhas=None):
+        """(B, C, n) só nos blocos ativos (ordem natural); `linhas` restringe a um subconjunto deles."""
         z = z * self._raiz_n
-        x = torch.stack([self.media[c] + z[:, s] @ self.modos[:, s].T for c, s in enumerate(self._fatias)], dim=1)
+        media = self.media if linhas is None else self.media[:, linhas]
+        modos = self.modos if linhas is None else self.modos[linhas]
+        x = torch.stack([media[c] + z[:, s] @ modos[:, s].T for c, s in enumerate(self._fatias)], dim=1)
         return self._limites(x)
 
     def decode(self, z, active_mask=None):
@@ -663,11 +666,13 @@ class DatasetSimulacoesCMG(Dataset):
         completo[:, leitor.ativo] = self.ler_ativos(idx)
         return natural_para_3d(completo, self.ni, self.nj, self.nk)
 
-    def matriz_ativos(self, normalizar=True):
+    def matriz_ativos(self, normalizar=True, ao_progredir=None):
         """(n_snapshots, C, n_ativos) de todos os itens (POD). Todos os .sr3 precisam da mesma máscara."""
         n_ativos = self.leitores[0].n_ativos
         x = np.empty((len(self), len(self.grid_props), n_ativos), dtype=np.float32)
         for i in range(len(self)):
+            if ao_progredir is not None:
+                ao_progredir(i / len(self))
             dados = self.ler_ativos(i)
             if dados.shape[1] != n_ativos:
                 raise ValueError(f"'{self.registros[self.indice[i][0]]['sr3']}' tem {dados.shape[1]} blocos "

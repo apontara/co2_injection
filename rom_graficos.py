@@ -84,7 +84,8 @@ def figura_3d(geo, valores, nome, faixa_cor, selecao, max_pontos=60000, exagero=
             xaxis_title="X (m)", yaxis_title="Y (m)", zaxis_title="Profundidade (m)",
             zaxis=dict(autorange="reversed"), aspectmode="manual",
             aspectratio=dict(x=rx / m, y=ry / m, z=max(rz / m, 0.05))))
-    fig.update_layout(height=680, margin=dict(l=0, r=0, t=10, b=0))
+    # Altura menor que a tela: sempre sobra área fora do gráfico para rolar a página
+    fig.update_layout(height=540, margin=dict(l=0, r=0, t=10, b=0))
     return fig, idx.size, n_sel
 
 

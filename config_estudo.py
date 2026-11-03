@@ -126,6 +126,9 @@ PDE_CAMPO_A_CADA = 1              # com a PDE ligada, aplica a cada N passos (N 
 CACHE_SNAPSHOTS_GB = 3.0          # memória para guardar os snapshots lidos dos .sr3 (0 = sem cache)
 PACIENCIA_PARADA = 8              # épocas sem melhora na validação até parar (None = nunca)
 MAX_SNAPSHOTS_VALIDACAO_EPOCA = 120  # validação parcial a cada época (None = todos)
+# Salvamento automático: o treino (por época) e o Monte Carlo (por seção) continuam de onde pararam
+# depois de uma interrupção. Rode a etapa com --do-zero para descartar o que foi salvo.
+SALVAMENTO_AUTOMATICO = True
 
 # ------------------------------------------------------------------------------
 # FÍSICA ALÉM DO HORIZONTE DOS DADOS (PINN EM PONTOS DE COLOCAÇÃO)
@@ -156,6 +159,8 @@ DATA_MAPAS_3D = None              # None = fim do horizonte; ou "AAAA-MM-DD"
 LIMIAR_SG_PLUMA = 0.05
 # subconjunto usado nos critérios espaciais (decodifica 3D)
 N_REALIZACOES_PLUMA = 500
+# Realizações usadas nos mapas 3D de percentis (None = as N_REALIZACOES_MC). Cada uma decodifica um mapa 3D.
+N_REALIZACOES_MAPAS = None
 # custo = N_BASE_SOBOL x (d + 2) avaliações do ROM
 N_BASE_SOBOL = 2048
 

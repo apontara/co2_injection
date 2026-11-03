@@ -43,6 +43,30 @@ def aviso(mensagem):
     print(f"    [AVISO] {mensagem}", flush=True)
 
 
+_ultimo_progresso = {"frac": -1.0, "t": 0.0}
+
+
+def progresso(fracao, texto=""):
+    """
+    Linha '[PROGRESSO] 42.0% | texto' para a barra da interface (fração do trabalho TOTAL da etapa).
+    Só imprime se avançou 0,5% ou passaram 5 s, para não encher o log.
+    """
+    import time
+    fracao = min(max(float(fracao), 0.0), 1.0)
+    agora = time.time()
+    if fracao - _ultimo_progresso["frac"] < 0.005 and agora - _ultimo_progresso["t"] < 5 and fracao < 1.0:
+        return
+    _ultimo_progresso.update(frac=fracao, t=agora)
+    print(f"[PROGRESSO] {100 * fracao:.1f}% | {texto}", flush=True)
+
+
+def salvar_atomico(salvar, caminho):
+    """Grava em um temporário e renomeia: uma queda no meio da gravação não corrompe o arquivo anterior."""
+    temporario = caminho + ".tmp"
+    salvar(temporario)
+    os.replace(temporario, caminho)
+
+
 # ==============================================================================
 # CONFIGURAÇÃO DO ESTUDO
 # ==============================================================================
