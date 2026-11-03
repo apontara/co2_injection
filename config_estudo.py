@@ -106,6 +106,27 @@ PESOS_PERDA = {
 # PINN desligada nas primeiras épocas e ligada em rampa
 EPOCAS_AQUECIMENTO_PINN = 5
 
+# Arquitetura do ROM:
+#   "autoencoder" -> convolução 3D não linear (melhor reconstrução; treino caro, ideal com GPU)
+#   "pod"         -> base linear de modos (SVD) só nos blocos ativos; treina em minutos na CPU
+ARQUITETURA_ROM = "autoencoder"
+POD_ENERGIA = 0.999               # (pod) fração da variância de cada canal mantida na base
+POD_MAX_MODOS = 64                # (pod) limite de modos por canal
+EPOCAS_POD = 400                  # (pod) épocas são rápidas: o treino é o de um MLP
+TAMANHO_LOTE_POD = 32
+PACIENCIA_PARADA_POD = 60
+
+# Desempenho
+DISPOSITIVO = "auto"              # "auto" (GPU CUDA se houver) | "cuda" | "cpu"
+# PDE de massa de CO2 nos campos 3D: custa 2 decodificações extras por amostra.
+#   "auto" -> só liga se DEN*, KR*, VIS* e X/Y/W_CO2 estiverem em PROPRIEDADES_MALHA
+#             (sem eles ela usa valores típicos e não aprende); True/False força
+PDE_CAMPO = "auto"
+PDE_CAMPO_A_CADA = 1              # com a PDE ligada, aplica a cada N passos (N > 1 acelera)
+CACHE_SNAPSHOTS_GB = 3.0          # memória para guardar os snapshots lidos dos .sr3 (0 = sem cache)
+PACIENCIA_PARADA = 8              # épocas sem melhora na validação até parar (None = nunca)
+MAX_SNAPSHOTS_VALIDACAO_EPOCA = 120  # validação parcial a cada época (None = todos)
+
 # ------------------------------------------------------------------------------
 # FÍSICA ALÉM DO HORIZONTE DOS DADOS (PINN EM PONTOS DE COLOCAÇÃO)
 # ------------------------------------------------------------------------------

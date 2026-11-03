@@ -1,10 +1,15 @@
 """
-ETAPA 2 - TREINAMENTO HÍBRIDO DO ROM (AUTOENCODER 3D + SURROGATE LATENTE + PINN)
+ETAPA 2 - TREINAMENTO HÍBRIDO DO ROM (AUTOENCODER 3D OU POD + SURROGATE LATENTE + PINN)
 
 Entrada : - plano_simulacoes_lhs_doe.xlsx (etapa 1): valores EXATOS das incertezas de cada cenário
           - os .sr3 rodados no CMG para cada cenário (SIM_XXXX/SIM_XXXX.sr3)
           - o deck base (.dat) para os arrays estáticos (POR, PERM, falhas) e as perfurações
 Saída   : rom_unisim_calibrado.pt (pesos, escalas, horizontes, máscara e métricas de validação cega)
+
+Arquiteturas (ARQUITETURA_ROM):
+  - "autoencoder": convolução 3D não linear; o treino é caro (melhor com GPU, ver DISPOSITIVO);
+  - "pod": base linear de modos (SVD) só nos blocos ativos; os coeficientes de cada snapshot
+    são calculados uma vez e o treino vira o de um MLP, em minutos na CPU.
 
 A física é imposta em dois lugares:
   - nos snapshots do CMG (junto com os dados);
@@ -26,13 +31,13 @@ try:
     import pandas as pd
     import torch
     import torch.nn.functional as F
-    from torch.utils.data import DataLoader
+    from torch.utils.data import DataLoader, Subset
 
     from rom_amostragem import CustomLHSSampler, NormalizadorEntradas
     from rom_cmg_io import CMGDeck, LeitorSR3, data_cmg_para_datetime, localizar_sr3
-    from rom_modelo import (CMG_GEM_3D_PINN_Loss, ConstrutorEstaticos, DatasetSimulacoesCMG,
-                            UniversalCMG3DAutoencoder, UniversalLatentSurrogate, estimar_escalas,
-                            salvar_rom)
+    from rom_modelo import (CMG_GEM_3D_PINN_Loss, ConstrutorEstaticos, DatasetSimulacoesCMG, ROMPOD,
+                            UniversalCMG3DAutoencoder, UniversalLatentSurrogate, ajustar_pod, estimar_escalas,
+                            indices_ativos_3d, salvar_rom)
 
     cfg = carregar_config()
     # Opções novas com padrão, para configurações antigas continuarem funcionando
@@ -43,10 +48,40 @@ try:
     OPERACAO_POS = getattr(cfg, "OPERACAO_POS_HORIZONTE", "manter")
     PESO_COLOCACAO = getattr(cfg, "PESO_FISICA_COLOCACAO", 1.0)
     DELTA_T_PINN_DIAS = 30.0  # passo da diferença central no tempo (dm/dt e taxas)
-    concluir_etapa("ETAPA 2.0", f"PyTorch {torch.__version__}")
+
+    ARQUITETURA = str(getattr(cfg, "ARQUITETURA_ROM", "autoencoder")).lower()
+    if ARQUITETURA not in ("autoencoder", "pod"):
+        raise ValueError(f"ARQUITETURA_ROM = '{ARQUITETURA}'; use 'autoencoder' ou 'pod'.")
+    DISPOSITIVO = str(getattr(cfg, "DISPOSITIVO", "auto")).lower()
+    PDE_CAMPO = getattr(cfg, "PDE_CAMPO", "auto")
+    PDE_A_CADA = max(1, int(getattr(cfg, "PDE_CAMPO_A_CADA", 1) or 1))
+    CACHE_GB = float(getattr(cfg, "CACHE_SNAPSHOTS_GB", 3.0) or 0.0)
+    MAX_VAL_EPOCA = getattr(cfg, "MAX_SNAPSHOTS_VALIDACAO_EPOCA", 120)
+    if ARQUITETURA == "pod":
+        N_EPOCAS = int(getattr(cfg, "EPOCAS_POD", 400))
+        LOTE = int(getattr(cfg, "TAMANHO_LOTE_POD", 32))
+        PACIENCIA = getattr(cfg, "PACIENCIA_PARADA_POD", 60)
+    else:
+        N_EPOCAS, LOTE = int(cfg.EPOCAS), int(cfg.TAMANHO_LOTE)
+        PACIENCIA = getattr(cfg, "PACIENCIA_PARADA", 8)
+    POD_ENERGIA = float(getattr(cfg, "POD_ENERGIA", 0.999))
+    POD_MAX_MODOS = int(getattr(cfg, "POD_MAX_MODOS", 64))
+    concluir_etapa("ETAPA 2.0", f"PyTorch {torch.__version__} | arquitetura: {ARQUITETURA}")
 except Exception as e:
     tratar_erro_etapa("ETAPA 2.0 (Importação/Configuração)", e,
                       "Instale os pacotes com: pip install torch h5py numpy scipy pandas openpyxl")
+
+
+def escolher_dispositivo():
+    """DISPOSITIVO: 'auto' (GPU CUDA se houver), 'cuda' ou 'cpu'."""
+    tem_gpu = torch.cuda.is_available()
+    if DISPOSITIVO in ("cuda", "gpu") and not tem_gpu:
+        aviso("DISPOSITIVO = 'cuda', mas este PyTorch não encontrou GPU CUDA "
+              f"(versão {torch.__version__}). O treino segue na CPU.")
+    if DISPOSITIVO == "cpu" or not tem_gpu:
+        return torch.device("cpu"), f"cpu ({torch.get_num_threads()} threads)"
+    torch.backends.cudnn.benchmark = True
+    return torch.device("cuda"), f"cuda ({torch.cuda.get_device_name(0)})"
 
 
 def mse_mascarado(pred, alvo, mask):
@@ -59,6 +94,13 @@ def peso_pinn(epoca):
     if epoca < aquec:
         return 0.0
     return base * min(1.0, (epoca - aquec + 1) / max(aquec, 1))
+
+
+def epoca_fisica_plena():
+    """Primeira época com a PINN no peso total (antes dela o modelo ainda não 'viu' toda a física)."""
+    if cfg.PESOS_PERDA.get("pinn", 0) <= 0 or cfg.EPOCAS_AQUECIMENTO_PINN <= 0:
+        return 0
+    return 2 * cfg.EPOCAS_AQUECIMENTO_PINN - 1
 
 
 # ------------------------------------------------------------------------------
@@ -133,7 +175,7 @@ def perda_fisica_series(params_n, t_n):
     return sum(partes.values()), partes
 
 
-def perda_colocacao():
+def perda_colocacao(com_campo):
     """Cenários e instantes sorteados (dentro e além do horizonte dos dados) só com perda física."""
     zero = torch.zeros((), device=device)
     if N_COLOCACAO <= 0:
@@ -147,20 +189,58 @@ def perda_colocacao():
     else:
         t = rng.uniform(0.0, 1.0, N_COLOCACAO)
     t_n = torch.as_tensor(t, dtype=torch.float32, device=device).view(-1, 1)
-    _, por0, perm = construtor(params_fis)
-    campo = model_ae.decode(surrogate(params_n, t_n), mascara)
-    perda_c, partes_c = perda_fisica_campos(params_n, t_n, por0, perm, campo)
+    perda_c, partes_c = zero, {}
+    if com_campo:
+        _, por0, perm = construtor(params_fis)
+        campo = model_ae.decode(surrogate(params_n, t_n), mascara)
+        perda_c, partes_c = perda_fisica_campos(params_n, t_n, por0, perm, campo)
     perda_s, partes_s = perda_fisica_series(params_n, t_n)
     partes = {f"col_{k}": float(v) for k, v in partes_c.items()}
     partes.update({f"col_{k}": float(v.detach()) for k, v in partes_s.items()})
     return perda_c + perda_s, partes
 
 
+def perda_pinn(params_fis, params_n, t_n, campo=None, por0=None, perm=None):
+    """
+    Física nos instantes dos dados (campos 3D) + pontos de colocação.
+    Os termos de campo só entram se a PINN tiver algum (ver PDE_CAMPO) e a cada PDE_CAMPO_A_CADA
+    passos; a física das séries (barata) entra em todo passo.
+    """
+    global contador_fisica
+    contador_fisica += 1
+    com_campo = pinn.tem_termos_campo and contador_fisica % PDE_A_CADA == 0
+    perda, partes = torch.zeros((), device=device), {}
+    if com_campo:
+        if campo is None:  # POD: decodifica só 2 cenários do lote, não o lote inteiro
+            params_fis, params_n, t_n = params_fis[:2], params_n[:2], t_n[:2]
+            campo = model_ae.decode(surrogate(params_n, t_n), mascara)
+        if por0 is None:
+            _, por0, perm = construtor(params_fis)
+        perda, partes = perda_fisica_campos(params_n, t_n, por0, perm, campo)
+    perda_col, partes_col = perda_colocacao(com_campo)
+    return perda + PESO_COLOCACAO * perda_col, {**partes, **partes_col}
+
+
 # ------------------------------------------------------------------------------
 # Passo de treino / avaliação
 # ------------------------------------------------------------------------------
+def concluir_passo(perdas, w_pinn, treinar):
+    total = sum(cfg.PESOS_PERDA[k] * v for k, v in perdas.items() if k != "pinn")
+    if "pinn" in perdas:
+        total = total + w_pinn * perdas["pinn"]
+    if not torch.isfinite(total):
+        raise ValueError("A perda total divergiu para NaN/Inf.")
+    if treinar:
+        otimizador.zero_grad()
+        total.backward()
+        torch.nn.utils.clip_grad_norm_(list(model_ae.parameters()) + list(surrogate.parameters()), 5.0)
+        otimizador.step()
+    return float(total.detach()), {k: float(v.detach()) for k, v in perdas.items()}
+
+
 def passo_lote(lote, treinar, epoca):
-    dyn_n, params_fis, params_n, t_n, series_n = [x.to(device) for x in lote]
+    """Autoencoder: reconstrução, Surrogate -> Decoder, inventários e PINN."""
+    dyn_n, params_fis, params_n, t_n, series_n = [x.to(device, non_blocking=True) for x in lote]
     static_n, por0, perm = construtor(params_fis)
 
     recon_n, z_enc, series_ae = model_ae(dyn_n, static_n, mascara)
@@ -177,22 +257,38 @@ def passo_lote(lote, treinar, epoca):
     partes_pinn = {}
     w_pinn = peso_pinn(epoca) if treinar else 0.0
     if w_pinn > 0:
-        perda_dados, partes = perda_fisica_campos(params_n, t_n, por0, perm, campo_sur)
-        perda_col, partes_col = perda_colocacao()
-        perdas["pinn"] = perda_dados + PESO_COLOCACAO * perda_col
-        partes_pinn = {**partes, **partes_col}
+        perdas["pinn"], partes_pinn = perda_pinn(params_fis, params_n, t_n, campo_sur, por0, perm)
+    total, partes = concluir_passo(perdas, w_pinn, treinar)
+    return total, partes, partes_pinn
 
-    total = sum(cfg.PESOS_PERDA[k] * v for k, v in perdas.items() if k != "pinn")
-    if "pinn" in perdas:
-        total = total + w_pinn * perdas["pinn"]
-    if not torch.isfinite(total):
-        raise ValueError("A perda total divergiu para NaN/Inf.")
-    if treinar:
-        otimizador.zero_grad()
-        total.backward()
-        torch.nn.utils.clip_grad_norm_(list(model_ae.parameters()) + list(surrogate.parameters()), 5.0)
-        otimizador.step()
-    return float(total.detach()), {k: float(v.detach()) for k, v in perdas.items()}, partes_pinn
+
+def passo_pod(d, treinar, epoca):
+    """
+    POD: os coeficientes z de cada snapshot já são conhecidos (projeção na base), então o erro
+    do campo nos blocos ativos é soma((z_sur - z)^2) / n_canais, sem decodificar o 3D.
+    """
+    z_sur = surrogate(d["params_n"], d["t"])
+    perdas = {
+        "surrogate_campo": torch.sum((z_sur - d["z"]) ** 2) / (z_sur.shape[0] * len(cfg.PROPRIEDADES_MALHA)),
+        "inventario": (F.mse_loss(model_ae.special_head(d["z"]), d["series"])
+                       + F.mse_loss(model_ae.special_head(z_sur), d["series"])),
+    }
+    partes_pinn = {}
+    w_pinn = peso_pinn(epoca) if treinar else 0.0
+    if w_pinn > 0:
+        perdas["pinn"], partes_pinn = perda_pinn(d["params_fis"], d["params_n"], d["t"])
+    total, partes = concluir_passo(perdas, w_pinn, treinar)
+    return total, partes, partes_pinn
+
+
+def lotes_de_treino():
+    if ARQUITETURA == "pod":
+        ordem = torch.randperm(dados_treino["z"].shape[0], device=device)
+        for i in range(0, len(ordem), LOTE):
+            ix = ordem[i:i + LOTE]
+            yield {k: v[ix] for k, v in dados_treino.items()}
+    else:
+        yield from loader
 
 
 @torch.no_grad()
@@ -206,7 +302,7 @@ def avaliar_validacao(dataset):
     m = mascara.unsqueeze(0).unsqueeze(0)
     n_ativos = float(mascara.sum())
     tempo_rom = 0.0
-    for lote in DataLoader(dataset, batch_size=cfg.TAMANHO_LOTE, shuffle=False):
+    for lote in DataLoader(dataset, batch_size=LOTE, shuffle=False):
         perda, _, _ = passo_lote(lote, treinar=False, epoca=0)
         total_perda += perda * lote[0].shape[0]
         dyn_n, _, params_n, t_n, series_n = [x.to(device) for x in lote]
@@ -229,10 +325,66 @@ def avaliar_validacao(dataset):
             "tempo_rom_por_passo_s": tempo_rom / n}
 
 
+@torch.no_grad()
+def avaliar_pod(d):
+    """Mesmas métricas de avaliar_validacao, calculadas pelos coeficientes (exatas, sem decodificar)."""
+    model_ae.eval()
+    surrogate.eval()
+    n = d["z"].shape[0]
+    z_sur = torch.cat([surrogate(d["params_n"][i:i + 4096], d["t"][i:i + 4096]) for i in range(0, n, 4096)])
+    dz2 = (z_sur - d["z"]) ** 2
+    s_sur = model_ae.special_head(z_sur)
+    inventario = F.mse_loss(model_ae.special_head(d["z"]), d["series"]) + F.mse_loss(s_sur, d["series"])
+    perda = (cfg.PESOS_PERDA["surrogate_campo"] * dz2.sum() / (n * len(cfg.PROPRIEDADES_MALHA))
+             + cfg.PESOS_PERDA["inventario"] * inventario)
+    # erro quadrático por snapshot e canal (soma nos blocos) = n_ativos |dz_c|^2 + parte fora da base
+    eq = torch.stack([dz2[:, s].sum(dim=1) for s in model_ae._fatias], dim=1) * model_ae.n_ativos + d["trunc"]
+    rmse = torch.sqrt(eq.sum(dim=0) / model_ae.n_ativos / n) * model_ae.escalas
+    t0 = time.perf_counter()
+    model_ae.para_fisico(model_ae.decode(surrogate(d["params_n"][:1], d["t"][:1]), mascara))
+    tempo = time.perf_counter() - t0
+    model_ae.train()
+    surrogate.train()
+    return {"perda": float(perda),
+            "rmse_canais": rmse.cpu().numpy(),
+            "erro_rel_series": (s_sur - d["series"]).abs().mean(dim=0).cpu().numpy(),
+            "tempo_rom_por_passo_s": tempo}
+
+
+def validar(final=False):
+    if ARQUITETURA == "pod":
+        return avaliar_pod(dados_val)
+    return avaliar_validacao(ds_val if final else ds_val_epoca)
+
+
+@torch.no_grad()
+def dados_pod(ds, x=None):
+    """Coeficientes do POD, metadados e parte fora da base (truncamento) de cada snapshot, no dispositivo."""
+    x = ds.matriz_ativos() if x is None else x
+    z, trunc = [], []
+    for i in range(0, len(x), 256):
+        bloco = torch.as_tensor(x[i:i + 256], device=device)
+        zb = model_ae.encode_ativos(bloco)
+        energia_total = ((bloco - model_ae.media) ** 2).sum(dim=2)
+        energia_base = torch.stack([(zb[:, s] ** 2).sum(dim=1) for s in model_ae._fatias], dim=1) * model_ae.n_ativos
+        z.append(zb)
+        trunc.append(torch.clamp(energia_total - energia_base, min=0.0))
+    p_fis, p_n, t, s = (torch.stack(c).to(device) for c in zip(*(ds.metadados(i) for i in range(len(ds)))))
+    return {"params_fis": p_fis, "params_n": p_n, "t": t, "series": s, "z": torch.cat(z), "trunc": torch.cat(trunc)}
+
+
+def subconjunto_validacao(ds, maximo):
+    """Validação a cada época em até `maximo` snapshots espaçados; a completa fica para o final."""
+    if not maximo or len(ds) <= int(maximo):
+        return ds
+    return Subset(ds, np.linspace(0, len(ds) - 1, int(maximo)).round().astype(int).tolist())
+
+
 if __name__ == "__main__":
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"\n[AMBIENTE] Dispositivo de processamento selecionado: {device}", flush=True)
+    device, descricao_dispositivo = escolher_dispositivo()
+    print(f"\n[AMBIENTE] Dispositivo de processamento selecionado: {descricao_dispositivo}", flush=True)
     rng = np.random.default_rng(cfg.SEMENTE)
+    contador_fisica = 0
 
     # --------------------------------------------------------------------------
     # 2.1 PLANO DO DoE E LOCALIZAÇÃO DOS .sr3
@@ -295,8 +447,11 @@ if __name__ == "__main__":
         normalizador = NormalizadorEntradas(cfg.CONFIG_INCERTEZAS)
         sampler = CustomLHSSampler(cfg.CONFIG_INCERTEZAS, seed=cfg.SEMENTE)
         nomes_series = list(cfg.SERIES_ESCALARES)
+        # O POD guarda todos os snapshots numa matriz própria; o cache só serve ao autoencoder
+        cache_gb = CACHE_GB if ARQUITETURA == "autoencoder" else 0.0
+        n_tr, n_va = len(conjuntos["TREINO"]), len(conjuntos["VALIDACAO_CEGA"])
         ds_treino = DatasetSimulacoesCMG(conjuntos["TREINO"], cfg.PROPRIEDADES_MALHA, cfg.SERIES_ESCALARES,
-                                         ni, nj, nk, normalizador)
+                                         ni, nj, nk, normalizador, cache_gb=cache_gb * n_tr / (n_tr + n_va))
         horizonte_dados_dias = ds_treino.horizonte_dados_dias
         horizonte_fisica_dias = horizonte_dados_dias
         if HORIZONTE_FISICA_ATE:
@@ -306,11 +461,13 @@ if __name__ == "__main__":
         t_dados_norm = horizonte_dados_dias / horizonte_norm_dias
         ds_treino.horizonte_dias = horizonte_norm_dias
         ds_val = (DatasetSimulacoesCMG(conjuntos["VALIDACAO_CEGA"], cfg.PROPRIEDADES_MALHA, cfg.SERIES_ESCALARES,
-                                       ni, nj, nk, normalizador, horizonte_norm_dias)
+                                       ni, nj, nk, normalizador, horizonte_norm_dias,
+                                       cache_gb=cache_gb * n_va / (n_tr + n_va))
                   if conjuntos["VALIDACAO_CEGA"] else ds_treino)
         escalas, escalas_series = estimar_escalas(ds_treino, mascara_np, semente=cfg.SEMENTE)
         ds_treino.definir_escalas(escalas, escalas_series)
         ds_val.definir_escalas(escalas, escalas_series)
+        ds_val_epoca = subconjunto_validacao(ds_val, MAX_VAL_EPOCA)
 
         crit = cfg.CRITERIO_IPCC
         usados = crit["retido"] + [crit["injetado"]] + ([crit["produzido"]] if crit.get("produzido") else [])
@@ -330,7 +487,15 @@ if __name__ == "__main__":
         if horizonte_fisica_dias > horizonte_dados_dias:
             print(f" -> Horizonte da física (colocação): {horizonte_fisica_dias:g} dias "
                   f"(até {HORIZONTE_FISICA_ATE}, operação depois dos dados: {OPERACAO_POS})", flush=True)
-        loader = DataLoader(ds_treino, batch_size=cfg.TAMANHO_LOTE, shuffle=True)
+        if cache_gb > 0:
+            total = len(ds_treino) + (len(ds_val) if ds_val is not ds_treino else 0)
+            cabem = int(cache_gb * 1024 ** 3 // (2 * len(cfg.PROPRIEDADES_MALHA) * leitor_ref.n_ativos))
+            print(f" -> Cache em memória: até {cache_gb:g} GB (cabem {min(cabem, total)} de {total} snapshots); "
+                  "a partir da 2ª época eles não são relidos do .sr3.", flush=True)
+        if ds_val_epoca is not ds_val and ARQUITETURA == "autoencoder":  # o POD valida tudo (é barato)
+            print(f" -> Validação a cada época em {len(ds_val_epoca)} de {len(ds_val)} snapshots "
+                  "(a completa roda no final).", flush=True)
+        loader = DataLoader(ds_treino, batch_size=LOTE, shuffle=True, pin_memory=device.type == "cuda")
         concluir_etapa("ETAPA 2.3", f"{len(ds_treino)} snapshots de treino e {len(ds_val)} de validação.")
     except Exception as e:
         tratar_erro_etapa("ETAPA 2.3 (Dataset)", e,
@@ -340,58 +505,100 @@ if __name__ == "__main__":
     # --------------------------------------------------------------------------
     # 2.4 MODELOS AUTO-CONFIGURÁVEIS
     # --------------------------------------------------------------------------
-    iniciar_etapa("ETAPA 2.4", "Auto-configuração do Autoencoder 3D, Surrogate e PINN")
+    iniciar_etapa("ETAPA 2.4", f"Auto-configuração do {'POD' if ARQUITETURA == 'pod' else 'Autoencoder 3D'}, "
+                               "Surrogate e PINN")
     try:
         mascara = torch.as_tensor(mascara_np, device=device)
         construtor = ConstrutorEstaticos(arrays_base, geometria["profundidade"], mascara_np,
                                          cfg.CONFIG_INCERTEZAS).to(device)
-        model_ae = UniversalCMG3DAutoencoder(
-            ni, nj, nk, cfg.PROPRIEDADES_MALHA, ConstrutorEstaticos.N_CANAIS, len(nomes_series),
-            n_incertezas=len(nomes_inc), n_ativos=leitor_ref.n_ativos, latent_dim=cfg.LATENT_DIM).to(device)
+        energias_pod = None
+        if ARQUITETURA == "pod":
+            t0 = time.perf_counter()
+            print(f" -> Lendo os blocos ativos dos {len(ds_treino)} snapshots de treino...", flush=True)
+            x_treino = ds_treino.matriz_ativos()
+            print(f"    leitura em {time.perf_counter() - t0:.0f} s; SVD (método dos snapshots)...", flush=True)
+            media, modos, energias_pod = ajustar_pod(x_treino, POD_ENERGIA, POD_MAX_MODOS, device)
+            model_ae = ROMPOD(ni, nj, nk, cfg.PROPRIEDADES_MALHA, len(nomes_series), leitor_ref.n_ativos,
+                              [m.shape[1] for m in modos]).to(device)
+            model_ae.definir_base(indices_ativos_3d(leitor_ref.ativo, ni, nj, nk), media, modos)
+            print(" -> Energia retida por canal: " + ", ".join(
+                f"{p}={100 * e:.3f}%" for p, e in zip(cfg.PROPRIEDADES_MALHA, energias_pod)), flush=True)
+            dados_treino = dados_pod(ds_treino, x_treino)
+            del x_treino
+            dados_val = dados_pod(ds_val) if ds_val is not ds_treino else dados_treino
+            print(f"    base e coeficientes prontos em {time.perf_counter() - t0:.0f} s.", flush=True)
+        else:
+            model_ae = UniversalCMG3DAutoencoder(
+                ni, nj, nk, cfg.PROPRIEDADES_MALHA, ConstrutorEstaticos.N_CANAIS, len(nomes_series),
+                n_incertezas=len(nomes_inc), n_ativos=leitor_ref.n_ativos, latent_dim=cfg.LATENT_DIM).to(device)
         model_ae.escalas.copy_(torch.as_tensor(escalas))
         model_ae.escalas_series.copy_(torch.as_tensor(escalas_series))
         surrogate = UniversalLatentSurrogate(len(nomes_inc), model_ae.latent_dim,
                                              razao_horizonte=horizonte_norm_dias / horizonte_dados_dias).to(device)
-        pinn = CMG_GEM_3D_PINN_Loss(cfg.PROPRIEDADES_MALHA, geometria, mascara_np, mascara_pocos).to(device)
+        pinn = CMG_GEM_3D_PINN_Loss(cfg.PROPRIEDADES_MALHA, geometria, mascara_np, mascara_pocos,
+                                    usar_pde=PDE_CAMPO).to(device)
         otimizador = torch.optim.AdamW(list(model_ae.parameters()) + list(surrogate.parameters()),
                                        lr=cfg.TAXA_APRENDIZADO, weight_decay=1e-4)
-        agendador = torch.optim.lr_scheduler.CosineAnnealingLR(otimizador, T_max=max(cfg.EPOCAS, 1))
+        agendador = torch.optim.lr_scheduler.CosineAnnealingLR(otimizador, T_max=max(N_EPOCAS, 1))
         concluir_etapa("ETAPA 2.4")
     except Exception as e:
         tratar_erro_etapa("ETAPA 2.4 (Instanciação das Redes)", e,
-                          "Em caso de falta de memória, reduza TAMANHO_LOTE ou fixe LATENT_DIM menor.")
+                          "Em caso de falta de memória, reduza TAMANHO_LOTE, fixe LATENT_DIM menor ou, no POD, "
+                          "reduza POD_MAX_MODOS.")
 
     # --------------------------------------------------------------------------
-    # 2.5 TREINAMENTO COM VALIDAÇÃO CEGA E MELHOR CHECKPOINT
+    # 2.5 TREINAMENTO COM VALIDAÇÃO CEGA, MELHOR CHECKPOINT E PARADA ANTECIPADA
     # --------------------------------------------------------------------------
     iniciar_etapa("ETAPA 2.5", "Treinamento híbrido (dados CMG + PINN + colocação) com validação cega")
     try:
-        melhor, melhor_estado, historico = float("inf"), None, []
-        for epoca in range(cfg.EPOCAS):
+        # O melhor checkpoint só é escolhido com a física no peso total: um modelo das épocas de
+        # aquecimento ajusta bem os dados, mas nunca aprendeu a física além do horizonte.
+        inicio_selecao = min(epoca_fisica_plena(), N_EPOCAS - 1)
+        if inicio_selecao > 0:
+            print(f" -> Melhor checkpoint escolhido a partir da época {inicio_selecao + 1} "
+                  "(física no peso total).", flush=True)
+        if PACIENCIA:
+            print(f" -> Parada antecipada: {PACIENCIA} épocas sem melhora na validação.", flush=True)
+        melhor, melhor_epoca, melhor_estado, historico, sem_melhora = float("inf"), 0, None, [], 0
+        inicio_treino = time.perf_counter()
+        for epoca in range(N_EPOCAS):
+            t0 = time.perf_counter()
             model_ae.train()
             surrogate.train()
             soma, n_lotes, partes_ult, pinn_ult = 0.0, 0, {}, {}
-            for lote in loader:
-                perda, partes_ult, p_pinn = passo_lote(lote, treinar=True, epoca=epoca)
+            for lote in lotes_de_treino():
+                perda, partes_ult, p_pinn = (passo_pod if ARQUITETURA == "pod" else passo_lote)(lote, True, epoca)
                 pinn_ult = p_pinn or pinn_ult
                 soma += perda
                 n_lotes += 1
             agendador.step()
-            val = avaliar_validacao(ds_val)
+            val = validar()
+            duracao = time.perf_counter() - t0
             historico.append({"epoca": epoca + 1, "perda_treino": soma / n_lotes, "perda_val": val["perda"],
-                              "peso_pinn": peso_pinn(epoca), **{f"pinn_{k}": v for k, v in pinn_ult.items()}})
-            print(f" -> Época {epoca + 1:03d}/{cfg.EPOCAS} | treino={soma / n_lotes:.5f} | "
-                  f"validação={val['perda']:.5f} | " +
+                              "peso_pinn": peso_pinn(epoca), "duracao_s": duracao,
+                              **{f"pinn_{k}": v for k, v in pinn_ult.items()}})
+            print(f" -> Época {epoca + 1:03d}/{N_EPOCAS} | treino={soma / n_lotes:.5f} | "
+                  f"validação={val['perda']:.5f} | {duracao:.0f} s | " +
                   " ".join(f"{k}={v:.4f}" for k, v in partes_ult.items()) +
                   (" | PINN[" + " ".join(f"{k}={v:.3g}" for k, v in pinn_ult.items()) + "]" if pinn_ult else ""),
                   flush=True)
+            if epoca < inicio_selecao:
+                continue
             if val["perda"] < melhor:
-                melhor = val["perda"]
+                melhor, melhor_epoca, sem_melhora = val["perda"], epoca + 1, 0
                 melhor_estado = ({k: v.clone() for k, v in model_ae.state_dict().items()},
                                  {k: v.clone() for k, v in surrogate.state_dict().items()})
-        model_ae.load_state_dict(melhor_estado[0])
-        surrogate.load_state_dict(melhor_estado[1])
-        concluir_etapa("ETAPA 2.5", f"Melhor perda de validação: {melhor:.5f}")
+            else:
+                sem_melhora += 1
+                if PACIENCIA and sem_melhora >= int(PACIENCIA):
+                    print(f" -> Parada antecipada na época {epoca + 1}: {sem_melhora} épocas sem melhora "
+                          f"(melhor: época {melhor_epoca}).", flush=True)
+                    break
+        if melhor_estado is not None:
+            model_ae.load_state_dict(melhor_estado[0])
+            surrogate.load_state_dict(melhor_estado[1])
+        concluir_etapa("ETAPA 2.5", f"Melhor perda de validação: {melhor:.5f} (época {melhor_epoca}) | "
+                                    f"tempo total {(time.perf_counter() - inicio_treino) / 60:.1f} min")
     except Exception as e:
         tratar_erro_etapa("ETAPA 2.5 (Treinamento)", e,
                           "Reduza TAMANHO_LOTE, N_COLOCACAO_POR_LOTE ou TAXA_APRENDIZADO; verifique NaN nos .sr3.")
@@ -401,7 +608,7 @@ if __name__ == "__main__":
     # --------------------------------------------------------------------------
     iniciar_etapa("ETAPA 2.6", "Métricas de validação cega e salvamento do ROM")
     try:
-        val = avaliar_validacao(ds_val)
+        val = validar(final=True)
         print(" -> RMSE dos campos (unidades físicas, caminho Surrogate -> Decoder):", flush=True)
         for p, r, s in zip(cfg.PROPRIEDADES_MALHA, val["rmse_canais"], escalas):
             print(f"      {p:<10} RMSE = {r:.5g}   ({100 * r / s:.2f}% da escala {s:.4g})", flush=True)
@@ -419,6 +626,9 @@ if __name__ == "__main__":
 
         os.makedirs(os.path.dirname(os.path.abspath(cfg.ARQUIVO_ROM)), exist_ok=True)
         salvar_rom(cfg.ARQUIVO_ROM, model_ae, surrogate, {
+            "arquitetura": ARQUITETURA,
+            "pod_energia_por_canal": energias_pod,
+            "dispositivo_treino": descricao_dispositivo,
             "config_incertezas": cfg.CONFIG_INCERTEZAS,
             "grid_props": list(cfg.PROPRIEDADES_MALHA),
             "series_nomes": nomes_series,
@@ -435,10 +645,11 @@ if __name__ == "__main__":
             "mascara_pocos": torch.as_tensor(mascara_pocos & (mascara_np > 0)),
             "geometria": {k: torch.as_tensor(np.ascontiguousarray(v, dtype=np.float32))
                           for k, v in geometria.items()},
-            "metricas_validacao": {"rmse_canais": val["rmse_canais"].tolist(),
-                                   "erro_rel_series": val["erro_rel_series"].tolist(),
+            "metricas_validacao": {"rmse_canais": np.asarray(val["rmse_canais"]).tolist(),
+                                   "erro_rel_series": np.asarray(val["erro_rel_series"]).tolist(),
                                    "tempo_rom_por_passo_s": val["tempo_rom_por_passo_s"]},
             "historico": historico,
+            "melhor_epoca": melhor_epoca,
             "ids_treino": [r["id"] for r in conjuntos["TREINO"]],
             "ids_validacao": [r["id"] for r in conjuntos["VALIDACAO_CEGA"]],
         })

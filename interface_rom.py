@@ -100,8 +100,9 @@ def salvar_se_mudou(novos):
 
 def iniciar_execucao(chave, config, argumentos=()):
     execs = st.session_state.setdefault("execucoes", {})
-    if any(e.ativa() for e in execs.values()):
-        st.error("Já existe uma etapa em execução. Aguarde terminar ou pare-a antes de iniciar outra.")
+    if executando_algo():
+        st.error("Já existe uma etapa em execução nesta máquina (talvez em outra aba). Aguarde terminar ou "
+                 "pare-a antes de iniciar outra: duas ao mesmo tempo dividem a CPU e ficam ambas lentas.")
         return
     ex = ri.Execucao(chave, config, os.path.join(estudo().pasta, "logs"), argumentos)
     execs[chave] = ex
@@ -125,7 +126,12 @@ def _painel_ativo(chave):
 
 
 def painel_execucao(chave):
-    ex = st.session_state.get("execucoes", {}).get(chave)
+    execs = st.session_state.setdefault("execucoes", {})
+    ex = execs.get(chave)
+    if ex is None or not ex.ativa():
+        externa = ri.execucao_registrada()   # iniciada em outra aba ou antes de recarregar a página
+        if externa is not None and externa.chave == chave:
+            execs[chave] = ex = externa
     if ex is not None and ex.ativa():
         _painel_ativo(chave)
         return
@@ -147,7 +153,9 @@ def painel_execucao(chave):
 
 
 def executando_algo():
-    return any(e.ativa() for e in st.session_state.get("execucoes", {}).values())
+    if any(e.ativa() for e in st.session_state.get("execucoes", {}).values()):
+        return True
+    return ri.execucao_registrada() is not None
 
 
 # ==============================================================================
@@ -579,6 +587,47 @@ def pagina_sr3():
             visualizador(geo, campos, f"sr3_{sid}", f"{sid} em {datas[passo]:%d/%m/%Y}")
 
 
+@st.cache_resource(show_spinner=False)
+def info_gpu():
+    import torch
+    return torch.cuda.get_device_name(0) if torch.cuda.is_available() else None
+
+
+def painel_colab(est, cfg_at, n_ok, rom):
+    pasta = os.path.join(cfg_at.get("PASTA_DOE", est.pasta), "colab")
+    arquivo_zip = os.path.join(pasta, "pacote_rom_colab.zip")
+    st.markdown("**Treinar no Google Colab**\n"
+                "1. Gere o pacote: código, deck, plano do DoE e os `.sr3` só com as propriedades usadas no treino.\n"
+                "2. Envie `pacote_rom_colab.zip` para a pasta raiz do seu Google Drive.\n"
+                "3. No Colab: *Arquivo → Fazer upload de notebook* → `treinar_rom_colab.ipynb` (na mesma pasta do "
+                "pacote); *Ambiente de execução → Alterar o tipo de ambiente de execução → GPU*; execute as células.\n"
+                "4. Carregue abaixo o `.pt` que o notebook baixar e siga para o Monte Carlo.")
+    if st.button("📦 Gerar pacote para o Colab", type="primary", disabled=n_ok == 0 or executando_algo()):
+        iniciar_execucao("colab", est.config_ativo())
+    painel_execucao("colab")
+    if os.path.isfile(arquivo_zip):
+        st.caption(f"Pacote: `{arquivo_zip}` ({os.path.getsize(arquivo_zip) / 1e9:.2f} GB, gerado em "
+                   f"{datetime.fromtimestamp(_mtime(arquivo_zip)):%d/%m/%Y %H:%M}); o notebook está na mesma pasta.")
+    enviado = st.file_uploader("ROM treinado no Colab (.pt)", type=["pt"])
+    if enviado is not None and st.button("Usar este ROM"):
+        dados = enviado.getvalue()
+        try:
+            import io
+
+            import torch
+            pacote = torch.load(io.BytesIO(dados), map_location="cpu", weights_only=False)
+            if not isinstance(pacote, dict) or "ae_args" not in pacote or "sur_estado" not in pacote:
+                raise ValueError("o arquivo não é um ROM salvo pela etapa 2")
+        except Exception as e:
+            st.error(f"Não foi possível abrir o .pt: {e}")
+            return
+        os.makedirs(os.path.dirname(os.path.abspath(rom)), exist_ok=True)
+        with open(rom, "wb") as arq:
+            arq.write(dados)
+        st.success(f"ROM salvo em `{rom}`.")
+        st.rerun()
+
+
 def pagina_treino():
     est = estudo()
     st.title("3 · Treinamento do ROM (dados + física)")
@@ -593,14 +642,77 @@ def pagina_treino():
                 "falhas, perfurações).")
 
     c = est.cfg
+    st.subheader("Arquitetura e local do treino")
+    arquiteturas = {"autoencoder": "Autoencoder 3D — não linear; treino pesado, ideal com GPU",
+                    "pod": "POD — base linear nos blocos ativos; treina em minutos na CPU"}
+    arq = st.radio("Arquitetura do ROM", list(arquiteturas), format_func=arquiteturas.get, horizontal=True,
+                   index=list(arquiteturas).index(c.get("ARQUITETURA_ROM", "autoencoder")),
+                   help="O POD comprime cada propriedade com SVD (modos lineares) e aprende só os coeficientes; "
+                        "perde a reconstrução não linear do autoencoder (frentes de saturação muito abruptas "
+                        "precisam de mais modos). Os dois produzem o mesmo tipo de .pt para o Monte Carlo.")
+    locais = {"local": "Este computador", "colab": "Google Colab (GPU gratuita)"}
+    local = st.radio("Onde treinar", list(locais), format_func=locais.get, horizontal=True,
+                     index=list(locais).index(est.estado.get("local_treino", "local")))
+    if local != est.estado.get("local_treino", "local"):
+        est.estado["local_treino"] = local
+        est.salvar_estado()
+    gpu = info_gpu()
+    dispositivo = c.get("DISPOSITIVO", "auto")
+    if local == "local":
+        g1, g2 = st.columns([1, 3])
+        opcoes_disp = ["auto", "cuda", "cpu"]
+        dispositivo = g1.selectbox("Dispositivo", opcoes_disp, index=opcoes_disp.index(dispositivo),
+                                   format_func={"auto": "automático", "cuda": "GPU (CUDA)", "cpu": "CPU"}.get)
+        if gpu:
+            g2.success(f"GPU disponível: **{gpu}**")
+        else:
+            g2.info("Nenhuma GPU CUDA neste computador (ou o PyTorch instalado é só CPU): o treino roda na CPU. "
+                    + ("Para o autoencoder, o Colab costuma ser de 20 a 50× mais rápido." if arq == "autoencoder"
+                       else ""))
+
     st.subheader("Parâmetros do treinamento")
-    a, b, d, e = st.columns(4)
-    epocas = a.number_input("Épocas", 1, 5000, int(c.get("EPOCAS", 30)))
-    lote = b.number_input("Tamanho do lote", 1, 64, int(c.get("TAMANHO_LOTE", 2)),
-                          help="Reduza para 1 se faltar memória (malhas grandes)")
+    a, b, d, e, f = st.columns(5)
+    if arq == "autoencoder":
+        epocas = a.number_input("Épocas", 1, 5000, int(c.get("EPOCAS", 30)))
+        lote = b.number_input("Tamanho do lote", 1, 64, int(c.get("TAMANHO_LOTE", 2)),
+                              help="Reduza para 1 se faltar memória (malhas grandes)")
+        auto_lat = e.toggle("Dimensão latente automática", value=c.get("LATENT_DIM") is None)
+        latent = None if auto_lat else e.number_input("Dimensão latente", 4, 512, int(c.get("LATENT_DIM") or 48))
+        epocas_pod, lote_pod = int(c.get("EPOCAS_POD", 400)), int(c.get("TAMANHO_LOTE_POD", 32))
+        energia, max_modos = float(c.get("POD_ENERGIA", 0.999)), int(c.get("POD_MAX_MODOS", 64))
+    else:
+        epocas_pod = a.number_input("Épocas", 1, 100_000, int(c.get("EPOCAS_POD", 400)),
+                                    help="No POD cada época leva de frações de segundo a poucos segundos.")
+        lote_pod = b.number_input("Tamanho do lote", 1, 4096, int(c.get("TAMANHO_LOTE_POD", 32)))
+        energia = e.number_input("Energia retida por canal", 0.9, 0.999999, float(c.get("POD_ENERGIA", 0.999)),
+                                 format="%.6f", help="Fração da variância dos snapshots que a base de modos mantém")
+        max_modos = f.number_input("Máx. de modos por canal", 1, 1024, int(c.get("POD_MAX_MODOS", 64)))
+        epocas, lote, latent = int(c.get("EPOCAS", 30)), int(c.get("TAMANHO_LOTE", 2)), c.get("LATENT_DIM")
     lr = d.number_input("Taxa de aprendizado", 1e-5, 1e-1, float(c.get("TAXA_APRENDIZADO", 1e-3)), format="%.5f")
-    auto_lat = e.toggle("Dimensão latente automática", value=c.get("LATENT_DIM") is None)
-    latent = None if auto_lat else e.number_input("Dimensão latente", 4, 512, int(c.get("LATENT_DIM") or 48))
+
+    with st.expander("Desempenho: física de campo, cache e parada antecipada"):
+        h1, h2, h3 = st.columns(3)
+        opcoes_pde = ["auto", True, False]
+        pde = h1.selectbox("PDE de massa nos campos 3D", opcoes_pde, index=opcoes_pde.index(c.get("PDE_CAMPO", "auto")),
+                           format_func={"auto": "automática", True: "sempre ligada", False: "desligada"}.get,
+                           help="Automática: só liga se DEN*, KR*, VIS* e X/Y/W_CO2 estiverem nas propriedades de "
+                                "malha. Sem eles, ela usa valores típicos, não aprende e deixa o passo ~4× mais lento. "
+                                "A física das séries (balanço de massa, operação) continua sempre.")
+        pde_cada = h2.number_input("Aplicar a PDE a cada N passos", 1, 100, int(c.get("PDE_CAMPO_A_CADA", 1)),
+                                   disabled=pde is False)
+        cache = h3.number_input("Cache de snapshots na memória (GB)", 0.0, 64.0, float(c.get("CACHE_SNAPSHOTS_GB", 3.0)),
+                                0.5, disabled=arq == "pod",
+                                help="Guarda os blocos ativos lidos dos .sr3 (≈2 bytes por bloco e propriedade); "
+                                     "a partir da 2ª época o .sr3 não é relido. O POD já guarda tudo na memória.")
+        i1, i2, i3 = st.columns(3)
+        chave_pac = "PACIENCIA_PARADA_POD" if arq == "pod" else "PACIENCIA_PARADA"
+        pac_atual = c.get(chave_pac, 60 if arq == "pod" else 8)
+        paciencia = i1.number_input("Parar após N épocas sem melhora (0 = nunca)", 0, 100_000, int(pac_atual or 0))
+        max_val = i2.number_input("Snapshots de validação por época (0 = todos)", 0, 100_000,
+                                  int(c.get("MAX_SNAPSHOTS_VALIDACAO_EPOCA", 120) or 0), disabled=arq == "pod",
+                                  help="A validação completa sempre roda no final.")
+        i3.caption("O melhor checkpoint só é escolhido depois que a física entra com peso total, para não "
+                   "ficar com um modelo das épocas de aquecimento, que nunca viu a física além dos dados.")
     with st.expander("Pesos das perdas"):
         pesos = dict(c.get("PESOS_PERDA", {}))
         cols = st.columns(len(pesos))
@@ -641,17 +753,31 @@ def pagina_treino():
                      "PESOS_PERDA": pesos, "EPOCAS_AQUECIMENTO_PINN": int(aquec), "HORIZONTE_FISICA_ATE": fis_ate,
                      "OPERACAO_POS_HORIZONTE": operacao, "N_COLOCACAO_POR_LOTE": int(n_col),
                      "FRACAO_COLOCACAO_ALEM": float(frac_alem), "BALANCO_MASSA_FECHADO": bool(balanco),
-                     "SERIES_ESCALARES": series_cfg})
-
-    if st.button("▶ Treinar o ROM", type="primary", disabled=n_ok == 0 or executando_algo()):
-        iniciar_execucao("etapa2", est.config_ativo())
-    painel_execucao("etapa2")
+                     "SERIES_ESCALARES": series_cfg, "ARQUITETURA_ROM": arq, "DISPOSITIVO": dispositivo,
+                     "EPOCAS_POD": int(epocas_pod), "TAMANHO_LOTE_POD": int(lote_pod), "POD_ENERGIA": float(energia),
+                     "POD_MAX_MODOS": int(max_modos), "PDE_CAMPO": pde, "PDE_CAMPO_A_CADA": int(pde_cada),
+                     "CACHE_SNAPSHOTS_GB": float(cache), chave_pac: int(paciencia) or None,
+                     "MAX_SNAPSHOTS_VALIDACAO_EPOCA": int(max_val) or None})
 
     rom = cfg_at.get("ARQUIVO_ROM", "")
+    if local == "local":
+        if st.button("▶ Treinar o ROM", type="primary", disabled=n_ok == 0 or executando_algo()):
+            iniciar_execucao("etapa2", est.config_ativo())
+        painel_execucao("etapa2")
+    else:
+        painel_colab(est, cfg_at, n_ok, rom)
+
     if not os.path.isfile(rom):
         return
     _, _, pacote = carregar_pacote(rom, _mtime(rom))
     st.subheader("Modelo treinado")
+    tipo = "POD" if pacote.get("arquitetura") == "pod" else "Autoencoder 3D"
+    extra = ""
+    if pacote.get("pod_energia_por_canal"):
+        extra = " | energia retida: " + ", ".join(f"{p} {100 * e:.2f}%" for p, e in
+                                                   zip(pacote["grid_props"], pacote["pod_energia_por_canal"]))
+    st.caption(f"Arquitetura: **{tipo}** | treinado em: {pacote.get('dispositivo_treino', '?')} | "
+               f"melhor época: {pacote.get('melhor_epoca', '?')}{extra}")
     m = st.columns(5)
     m[0].metric("Dimensão latente", pacote["ae_args"]["latent_dim"])
     m[1].metric("Cenários de treino", len(pacote.get("ids_treino", [])))
@@ -956,8 +1082,11 @@ def barra_lateral():
         ("Monte Carlo", os.path.isfile(os.path.join(cfg_at.get("PASTA_RESULTADOS", ""), "resultados_risco_rom.xlsx"))),
     ]
     st.sidebar.markdown("\n".join(f"- {'✅' if ok else '⬜'} {nome}" for nome, ok in itens))
-    if executando_algo():
-        ativa = next(k for k, e in st.session_state["execucoes"].items() if e.ativa())
+    ativa = next((k for k, e in st.session_state.get("execucoes", {}).items() if e.ativa()), None)
+    if ativa is None:
+        externa = ri.execucao_registrada()
+        ativa = externa and f"{externa.chave} (iniciada em outra aba)"
+    if ativa:
         st.sidebar.warning(f"⏳ Executando: {ativa}")
 
 

@@ -745,21 +745,27 @@ class LeitorSR3:
             conjuntos.append(set(self.passos_por_prop[real]))
         return sorted(set.intersection(*conjuntos)) if conjuntos else []
 
-    def ler_malha(self, propriedades, passo):
-        """Array (n_props, n_total) em ordem natural, zero nos blocos inativos."""
-        saida = np.zeros((len(propriedades), self.n_total), dtype=np.float32)
+    def ler_malha_ativos(self, propriedades, passo):
+        """Array (n_props, n_ativos): só os blocos ativos, em ordem natural."""
+        saida = np.empty((len(propriedades), self.n_ativos), dtype=np.float32)
         with h5py.File(self.caminho, "r") as f:
             for c, prop in enumerate(propriedades):
                 ds = f[self.passos_por_prop[self.resolver_propriedade(prop)][passo]]
                 valores = np.asarray(ds[:], dtype=np.float32).reshape(-1)
                 if valores.size == self.n_ativos:
-                    saida[c, self.ativo] = valores[self.icstps[self.ativo] - 1]
+                    saida[c] = valores[self.icstps[self.ativo] - 1]
                 elif valores.size == self.n_total:
-                    saida[c] = valores * self.ativo
+                    saida[c] = valores[self.ativo]
                 else:
                     raise ValueError(
                         f"'{prop}' no passo {passo} tem {valores.size} valores; esperado {self.n_ativos} "
                         f"(ativos) ou {self.n_total} (malha completa).")
+        return saida
+
+    def ler_malha(self, propriedades, passo):
+        """Array (n_props, n_total) em ordem natural, zero nos blocos inativos."""
+        saida = np.zeros((len(propriedades), self.n_total), dtype=np.float32)
+        saida[:, self.ativo] = self.ler_malha_ativos(propriedades, passo)
         return saida
 
     def serie(self, grupo, origem, variavel):

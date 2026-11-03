@@ -18,6 +18,7 @@ import re
 import runpy
 import subprocess
 import sys
+import tempfile
 from datetime import datetime
 
 import numpy as np
@@ -32,7 +33,10 @@ SCRIPTS = {
     "sinteticos": ("gerar_sr3_sinteticos.py", ".sr3 sintéticos prontos em"),
     "etapa2": ("etapa2_treinamento_rom.py", "[SUCESSO - ETAPA 2.6]"),
     "etapa3": ("etapa3_monte_carlo_risco.py", "[SUCESSO - ETAPA 3.6]"),
+    "colab": ("preparar_colab.py", "Pacote para o Colab pronto em"),
 }
+# Uma etapa por vez na máquina, mesmo com várias abas/sessões da interface abertas
+ARQUIVO_TRAVA = os.path.join(tempfile.gettempdir(), "rom_co2_execucao_ativa.json")
 DISTRIBUICOES = ["uniform", "loguniform", "normal", "triangular", "discrete"]
 TIPOS_APLICACAO = ["transf", "mult_array", "taxa_injecao"]
 COLUNAS_INCERTEZA = ["Usar", "Nome", "Tipo", "Alvo", "Distribuicao", "low", "high", "mode", "mean", "std", "values"]
@@ -344,13 +348,85 @@ class Execucao:
                                          cwd=PASTA_PROJETO, env=env, stdout=self._arquivo,
                                          stderr=subprocess.STDOUT, creationflags=flags)
         self.inicio = datetime.now()
+        try:
+            with open(ARQUIVO_TRAVA, "w", encoding="utf-8") as f:
+                json.dump({"chave": chave, "pid": self.processo.pid, "log": self.log,
+                           "inicio": self.inicio.isoformat()}, f)
+        except OSError:
+            pass
 
     def ativa(self):
         return self.processo.poll() is None
 
     def parar(self):
         if self.ativa():
-            self.processo.terminate()
+            encerrar_processo(self.processo.pid)
+
+
+class ExecucaoExterna:
+    """Etapa iniciada por outra aba ou sessão da interface (lida do arquivo de trava)."""
+
+    def __init__(self, registro):
+        self.chave, self.pid, self.log = registro["chave"], int(registro["pid"]), registro["log"]
+        self.inicio = datetime.fromisoformat(registro["inicio"])
+
+    def ativa(self):
+        return processo_vivo(self.pid)
+
+    def parar(self):
+        encerrar_processo(self.pid)
+
+
+def processo_vivo(pid):
+    """True se o processo existe, ainda roda e é um Python (evita PID reaproveitado pelo Windows)."""
+    if not pid:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(int(pid), 0)
+            return True
+        except OSError:
+            return False
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        codigo = ctypes.c_ulong()
+        if not k32.GetExitCodeProcess(h, ctypes.byref(codigo)) or codigo.value != 259:  # STILL_ACTIVE
+            return False
+        nome = ctypes.create_unicode_buffer(1024)
+        tamanho = ctypes.c_ulong(1024)
+        if k32.QueryFullProcessImageNameW(h, 0, nome, ctypes.byref(tamanho)):
+            return "python" in os.path.basename(nome.value).lower()
+        return True
+    finally:
+        k32.CloseHandle(h)
+
+
+def encerrar_processo(pid):
+    """Encerra o processo e os filhos: no Windows, o python.exe do venv é um lançador que abre outro."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    else:
+        try:
+            os.kill(int(pid), 15)
+        except OSError:
+            pass
+
+
+def execucao_registrada():
+    """A etapa em execução nesta máquina (de qualquer aba da interface), ou None."""
+    try:
+        with open(ARQUIVO_TRAVA, encoding="utf-8") as f:
+            registro = json.load(f)
+        if processo_vivo(registro.get("pid")):
+            return ExecucaoExterna(registro)
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return None
 
 
 def ler_log(caminho, max_linhas=400):
@@ -383,6 +459,12 @@ def progresso_log(texto, chave):
     if chave == "etapa3":
         n = len(set(re.findall(r"\[SUCESSO - ETAPA 3\.(\d)\]", texto)))
         return n / 7, f"{n} de 7 seções"
+    if chave == "colab":
+        feitos = re.findall(r"\((\d+)/(\d+),", texto)
+        if feitos:
+            a, b = map(int, feitos[-1])
+            return 0.05 + 0.95 * a / b, f"{a} de {b} .sr3 no pacote"
+        return 0.03, "Lendo o estudo"
     if chave == "etapa1":
         sims = re.findall(r"-> (SIM_\d+)", texto)
         return (0.5 + 0.5 * min(len(sims) / 100, 1)) if sims else 0.1, f"{len(sims)} decks gerados"

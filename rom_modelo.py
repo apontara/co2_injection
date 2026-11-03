@@ -2,10 +2,12 @@
 Modelo de Ordem Reduzida (ROM) híbrido com restrições físicas:
 
   UniversalCMG3DAutoencoder  -> comprime os mapas 3D em z e reconstrói (com limites físicos)
+  ROMPOD                     -> alternativa linear e rápida: modos de POD (SVD) só nos blocos ativos
   UniversalLatentSurrogate   -> (incertezas normalizadas, t normalizado) -> z(t)
   CMG_GEM_3D_PINN_Loss       -> resíduos físicos (porosidade, Kozeny-Carman, histerese, massa de CO2)
   ConstrutorEstaticos        -> canais estáticos de cada cenário (POR/PERM/falhas com os multiplicadores)
-  DatasetSimulacoesCMG       -> carregamento sob demanda dos .sr3 (um passo de tempo por item)
+  DatasetSimulacoesCMG       -> carregamento sob demanda dos .sr3 (um passo de tempo por item),
+                                com cache opcional em memória dos blocos ativos
 
 Convenção: o Autoencoder trabalha em unidades NORMALIZADAS (campo / escala do canal);
 `para_fisico` converte de volta. As escalas ficam salvas no .pt junto com os pesos.
@@ -165,6 +167,145 @@ class UniversalCMG3DAutoencoder(nn.Module):
 
 
 # ==============================================================================
+# ROM LINEAR POR POD (ALTERNATIVA RÁPIDA AO AUTOENCODER)
+# ==============================================================================
+
+def indices_ativos_3d(ativo_natural, ni, nj, nk):
+    """Posição no 3D achatado (i, j, k) de cada bloco ativo, na ordem natural do CMG (I mais rápido)."""
+    nat = np.flatnonzero(np.asarray(ativo_natural).reshape(-1))
+    i, j, k = nat % ni, (nat // ni) % nj, nat // (ni * nj)
+    return (i * nj + j) * nk + k
+
+
+def ajustar_pod(snapshots, energia=0.999, max_modos=64, device="cpu"):
+    """
+    POD de cada canal pelo método dos snapshots: autovetores da matriz de Gram (n_snap x n_snap),
+    bem mais barata que a SVD direta quando há muito mais blocos que snapshots.
+    snapshots: (n_snap, C, n_ativos) normalizados. Devolve média (C, n_ativos), lista de modos
+    (n_ativos, r_c) e a energia retida por canal.
+    """
+    medias, modos, energias = [], [], []
+    for c in range(snapshots.shape[1]):
+        x = torch.as_tensor(np.ascontiguousarray(snapshots[:, c]), device=device)
+        media = x.mean(dim=0)
+        x = x - media
+        gram = (x @ x.T).double()
+        autoval, autovet = torch.linalg.eigh(gram)
+        autoval, autovet = autoval.flip(0).clamp(min=0.0), autovet.flip(1)
+        total = float(autoval.sum())
+        if total <= 0:                                   # canal constante: um modo nulo
+            modos.append(torch.zeros(x.shape[1], 1, device=device))
+            medias.append(media)
+            energias.append(1.0)
+            continue
+        acumulada = torch.cumsum(autoval, 0) / total
+        r = int(torch.searchsorted(acumulada, torch.tensor(energia, dtype=acumulada.dtype, device=device))) + 1
+        r = max(1, min(r, int(max_modos), int((autoval > 1e-12 * autoval[0]).sum())))
+        fi = (x.T @ autovet[:, :r].float()) / torch.sqrt(autoval[:r]).float()
+        modos.append(fi)
+        medias.append(media)
+        energias.append(float(acumulada[r - 1]))
+    return torch.stack(medias), modos, energias
+
+
+class ROMPOD(nn.Module):
+    """
+    ROM linear por POD: cada canal = média + modos (só nos blocos ativos) x coeficientes.
+    Tem a mesma interface do autoencoder (encode, decode, special_head, para_fisico...),
+    então o Surrogate, a PINN, o Monte Carlo e a interface funcionam igual.
+    z = coeficientes / sqrt(n_ativos), de modo que soma((z_prev - z)^2) / n_canais é o erro
+    quadrático médio do campo nos blocos ativos (fora a parte que a base truncada não representa).
+    """
+
+    def __init__(self, ni, nj, nk, grid_props, num_special, n_ativos, modos_por_canal, latent_dim=None):
+        super().__init__()
+        self.args = dict(ni=ni, nj=nj, nk=nk, grid_props=list(grid_props), num_special=num_special,
+                         n_ativos=int(n_ativos), modos_por_canal=[int(m) for m in modos_por_canal])
+        self.ni, self.nj, self.nk = ni, nj, nk
+        self.grid_props = [p.upper() for p in grid_props]
+        self.dyn_channels = len(self.grid_props)
+        self.num_special = max(1, num_special)
+        self.n_ativos = int(n_ativos)
+        self.latent_dim = int(sum(modos_por_canal))
+        self.args["latent_dim"] = self.latent_dim
+        inicio = np.cumsum([0] + list(modos_por_canal))
+        self._fatias = [slice(int(a), int(b)) for a, b in zip(inicio[:-1], inicio[1:])]
+        self._raiz_n = math.sqrt(self.n_ativos)
+
+        self.register_buffer("indices", torch.zeros(self.n_ativos, dtype=torch.long))
+        self.register_buffer("media", torch.zeros(self.dyn_channels, self.n_ativos))
+        self.register_buffer("modos", torch.zeros(self.n_ativos, self.latent_dim))
+        self.register_buffer("escalas", torch.ones(self.dyn_channels))
+        self.register_buffer("escalas_series", torch.ones(self.num_special))
+
+        spec_hidden = max(16, int(2 ** math.ceil(math.log2(max(self.latent_dim, self.num_special * 2)))))
+        self.special_head = nn.Sequential(nn.Linear(self.latent_dim, spec_hidden), nn.GELU(),
+                                          nn.Linear(spec_hidden, self.num_special))
+        print(f" -> [POD] Malha={ni}x{nj}x{nk} | Blocos ativos={self.n_ativos} | Modos por canal="
+              f"{dict(zip(self.grid_props, self.args['modos_por_canal']))} | Latent_Dim={self.latent_dim}", flush=True)
+
+    def definir_base(self, indices, media, modos):
+        self.indices.copy_(torch.as_tensor(indices, dtype=torch.long))
+        self.media.copy_(media)
+        self.modos.copy_(torch.cat(list(modos), dim=1))
+
+    def encode_ativos(self, x_ativos):
+        """(B, C, n_ativos) normalizado -> z."""
+        x = x_ativos - self.media
+        return torch.cat([x[:, c] @ self.modos[:, s] for c, s in enumerate(self._fatias)], dim=1) / self._raiz_n
+
+    def encode(self, dyn_norm, static_norm=None):
+        return self.encode_ativos(dyn_norm.flatten(2)[:, :, self.indices])
+
+    def decode_ativos(self, z):
+        z = z * self._raiz_n
+        x = torch.stack([self.media[c] + z[:, s] @ self.modos[:, s].T for c, s in enumerate(self._fatias)], dim=1)
+        return self._limites(x)
+
+    def decode(self, z, active_mask=None):
+        x = self.decode_ativos(z)
+        saida = x.new_zeros(z.shape[0], self.dyn_channels, self.ni * self.nj * self.nk)
+        saida[:, :, self.indices] = x
+        return saida.view(-1, self.dyn_channels, self.ni, self.nj, self.nk)
+
+    def _limites(self, x):
+        """Mesmos limites físicos do autoencoder, mas por recorte (a base é linear)."""
+        saidas = [None] * self.dyn_channels
+        sat = [i for i, p in enumerate(self.grid_props) if p in SATURACOES]
+        if len(sat) == 3:
+            s = torch.clamp(x[:, sat], min=0.0)
+            s = s / torch.clamp(s.sum(dim=1, keepdim=True), min=1e-6)    # Sw + So + Sg = 1
+            for n, i in enumerate(sat):
+                saidas[i] = s[:, n]
+        elif len(sat) == 2:
+            nomes = [self.grid_props[i] for i in sat]
+            livre = sat[nomes.index("SG")] if "SG" in nomes else sat[0]
+            outro = sat[1] if livre == sat[0] else sat[0]
+            saidas[livre] = torch.clamp(x[:, livre], 0.0, 1.0)
+            saidas[outro] = 1.0 - saidas[livre]
+        for i, p in enumerate(self.grid_props):
+            if saidas[i] is not None:
+                continue
+            if p == "DPORMNR":
+                saidas[i] = torch.clamp(x[:, i], -1.0, 1.0)
+            elif escala_fixa(p) is not None:
+                saidas[i] = torch.clamp(x[:, i], 0.0, 1.0)
+            else:
+                saidas[i] = F.relu(x[:, i])
+        return torch.stack(saidas, dim=1)
+
+    def forward(self, dyn_norm, static_norm, active_mask):
+        z = self.encode(dyn_norm, static_norm)
+        return self.decode(z, active_mask), z, self.special_head(z)
+
+    def para_fisico(self, campos_norm):
+        return campos_norm * self.escalas.view(1, -1, *([1] * (campos_norm.dim() - 2)))
+
+    def series_para_fisico(self, series_norm):
+        return series_norm * self.escalas_series.view(1, -1)
+
+
+# ==============================================================================
 # SURROGATE LATENTE
 # ==============================================================================
 
@@ -316,7 +457,7 @@ class CMG_GEM_3D_PINN_Loss(nn.Module):
         "W": ("SW", "DENW", "KRW", "VISW", "W_CO2"),
     }
 
-    def __init__(self, grid_props, geometria, mascara, mascara_pocos=None):
+    def __init__(self, grid_props, geometria, mascara, mascara_pocos=None, usar_pde="auto"):
         super().__init__()
         self.grid_props = [p.upper() for p in grid_props]
         t = lambda a: torch.as_tensor(np.ascontiguousarray(a, dtype=np.float32)).view(1, 1, *np.shape(a))
@@ -328,10 +469,19 @@ class CMG_GEM_3D_PINN_Loss(nn.Module):
         for nome in ("dx", "dy", "dz"):
             self.register_buffer(nome, torch.clamp(t(geometria[nome]), min=1e-3))
         self.register_buffer("prof", t(geometria["profundidade"]))
-        self.tem_pde = "PRES" in self.grid_props and any(s in self.grid_props for s in SATURACOES)
+        possivel = "PRES" in self.grid_props and any(s in self.grid_props for s in SATURACOES)
         faltando = [c for fase in self.CANAIS_FASE.values() for c in fase[1:] if c not in self.grid_props]
-        if self.tem_pde and faltando:
+        # "auto": a PDE de massa só entra com densidades, kr, viscosidades e frações de CO2 na saída.
+        # Sem eles, ela usa valores típicos, não aprende nada e custa 2 decodificações extras por amostra.
+        self.tem_pde = possivel and (not faltando if usar_pde == "auto" else bool(usar_pde))
+        if possivel and not self.tem_pde:
+            motivo = f"faltam {faltando} na saída" if usar_pde == "auto" else "PDE_CAMPO = False"
+            print(f"    [PINN] PDE de massa de CO2 nos campos desligada ({motivo}).", flush=True)
+        elif self.tem_pde and faltando:
             print(f"    [PINN] Canais ausentes (usando valores típicos): {faltando}", flush=True)
+        # Algum termo físico depende dos campos 3D? Senão, nem é preciso decodificá-los.
+        self.tem_termos_campo = (self.tem_pde or "POROS" in self.grid_props
+                                 or {"SGRHYS", "SG"} <= set(self.grid_props))
 
     def _canal(self, campos, nome):
         if nome in self.grid_props:
@@ -446,11 +596,14 @@ class CMG_GEM_3D_PINN_Loss(nn.Module):
 class DatasetSimulacoesCMG(Dataset):
     """
     Cada item = (simulação, passo de tempo com mapas de malha). Só o passo sorteado é lido do disco.
+    Com cache_gb > 0, os blocos ativos de cada snapshot lido ficam na memória (float16 escalado por
+    canal, ~2 bytes por bloco ativo e canal), e as épocas seguintes não releem o .sr3.
     registros: [{"id", "sr3", "params_fis"(np.array d)}]
     series_config: {nome: (grupo, origem, variavel)}
     """
 
-    def __init__(self, registros, grid_props, series_config, ni, nj, nk, normalizador, horizonte_dias=None):
+    def __init__(self, registros, grid_props, series_config, ni, nj, nk, normalizador, horizonte_dias=None,
+                 cache_gb=0.0):
         if not registros:
             raise ValueError("Lista de simulações vazia.")
         self.registros = registros
@@ -461,6 +614,8 @@ class DatasetSimulacoesCMG(Dataset):
         self.escalas = None
         self.escalas_series = None
         self.leitores, self.series, self.indice = [], [], []
+        self.limite_cache = int(max(float(cache_gb or 0.0), 0.0) * 1024 ** 3)
+        self._cache, self.bytes_cache = {}, 0
 
         for r_idx, reg in enumerate(registros):
             leitor = LeitorSR3(reg["sr3"], ni, nj, nk)
@@ -487,31 +642,65 @@ class DatasetSimulacoesCMG(Dataset):
         self.escalas = np.asarray(escalas, dtype=np.float32)
         self.escalas_series = np.asarray(escalas_series, dtype=np.float32)
 
-    def ler_bruto(self, idx):
+    def ler_ativos(self, idx):
+        """(C, n_ativos) em unidades físicas, do cache em memória quando possível."""
+        if idx in self._cache:
+            valores, escala = self._cache[idx]
+            return valores.astype(np.float32) * escala
         r_idx, passo = self.indice[idx]
-        dados = self.leitores[r_idx].ler_malha(self.grid_props, passo)
-        return natural_para_3d(dados, self.ni, self.nj, self.nk)
+        dados = self.leitores[r_idx].ler_malha_ativos(self.grid_props, passo)
+        if self.bytes_cache + 2 * dados.size <= self.limite_cache:
+            # float16 dividido pelo máximo do canal: PRES em kPa passaria do limite do float16 (65504)
+            escala = np.abs(dados).max(axis=1, keepdims=True)
+            escala[escala == 0] = 1.0
+            self._cache[idx] = ((dados / escala).astype(np.float16), escala.astype(np.float32))
+            self.bytes_cache += 2 * dados.size
+        return dados
+
+    def ler_bruto(self, idx):
+        leitor = self.leitores[self.indice[idx][0]]
+        completo = np.zeros((len(self.grid_props), leitor.n_total), dtype=np.float32)
+        completo[:, leitor.ativo] = self.ler_ativos(idx)
+        return natural_para_3d(completo, self.ni, self.nj, self.nk)
+
+    def matriz_ativos(self, normalizar=True):
+        """(n_snapshots, C, n_ativos) de todos os itens (POD). Todos os .sr3 precisam da mesma máscara."""
+        n_ativos = self.leitores[0].n_ativos
+        x = np.empty((len(self), len(self.grid_props), n_ativos), dtype=np.float32)
+        for i in range(len(self)):
+            dados = self.ler_ativos(i)
+            if dados.shape[1] != n_ativos:
+                raise ValueError(f"'{self.registros[self.indice[i][0]]['sr3']}' tem {dados.shape[1]} blocos "
+                                 f"ativos; o primeiro .sr3 tem {n_ativos}. O POD exige a mesma máscara em todos.")
+            x[i] = dados
+        if normalizar and self.escalas is not None:
+            x /= self.escalas[None, :, None]
+        return x
 
     def valores_series(self, r_idx, dias):
         return np.array([np.interp(dias, *self.series[r_idx][n]) for n in self.series_nomes], dtype=np.float32)
+
+    def metadados(self, idx):
+        """(params_fis, params_norm, t_norm, séries normalizadas) de um item, sem ler os mapas."""
+        r_idx, passo = self.indice[idx]
+        dias = self.leitores[r_idx].dias_master[passo]
+        series = self.valores_series(r_idx, dias)
+        if self.escalas_series is not None:
+            series = series / self.escalas_series
+        params_fis = torch.as_tensor(self.registros[r_idx]["params_fis"], dtype=torch.float32)
+        return (params_fis,
+                self.normalizador.normalizar(params_fis),
+                torch.tensor([dias / self.horizonte_dias], dtype=torch.float32),
+                torch.from_numpy(series))
 
     def __len__(self):
         return len(self.indice)
 
     def __getitem__(self, idx):
-        r_idx, passo = self.indice[idx]
         dyn = self.ler_bruto(idx)
-        dias = self.leitores[r_idx].dias_master[passo]
-        series = self.valores_series(r_idx, dias)
         if self.escalas is not None:
             dyn = dyn / self.escalas[:, None, None, None]
-            series = series / self.escalas_series
-        params_fis = torch.as_tensor(self.registros[r_idx]["params_fis"], dtype=torch.float32)
-        return (torch.from_numpy(dyn),
-                params_fis,
-                self.normalizador.normalizar(params_fis),
-                torch.tensor([dias / self.horizonte_dias], dtype=torch.float32),
-                torch.from_numpy(series))
+        return (torch.from_numpy(dyn), *self.metadados(idx))
 
 
 def estimar_escalas(dataset, mascara_3d, n_amostras=40, semente=0):
@@ -543,16 +732,19 @@ def estimar_escalas(dataset, mascara_3d, n_amostras=40, semente=0):
 # ==============================================================================
 
 def salvar_rom(caminho, model_ae, surrogate, metadados):
-    pacote = {"ae_args": model_ae.args, "ae_estado": model_ae.state_dict(),
-              "sur_args": surrogate.args, "sur_estado": surrogate.state_dict()}
+    na_cpu = lambda estado: {k: v.detach().cpu() for k, v in estado.items()}   # treinado na GPU abre na CPU
+    pacote = {"ae_args": model_ae.args, "ae_estado": na_cpu(model_ae.state_dict()),
+              "sur_args": surrogate.args, "sur_estado": na_cpu(surrogate.state_dict())}
     pacote.update(metadados)
     torch.save(pacote, caminho)
-    print(f"\n[SUCESSO] Modelo Reduzido (Autoencoder + Surrogate) salvo em: {caminho}", flush=True)
+    tipo = "POD" if isinstance(model_ae, ROMPOD) else "Autoencoder"
+    print(f"\n[SUCESSO] Modelo Reduzido ({tipo} + Surrogate) salvo em: {caminho}", flush=True)
 
 
 def carregar_rom(caminho, device="cpu"):
     pacote = torch.load(caminho, map_location=device, weights_only=False)
-    model_ae = UniversalCMG3DAutoencoder(**pacote["ae_args"]).to(device)
+    classe = ROMPOD if pacote.get("arquitetura") == "pod" else UniversalCMG3DAutoencoder
+    model_ae = classe(**pacote["ae_args"]).to(device)
     model_ae.load_state_dict(pacote["ae_estado"])
     surrogate = UniversalLatentSurrogate(**pacote["sur_args"]).to(device)
     surrogate.load_state_dict(pacote["sur_estado"])
