@@ -432,6 +432,9 @@ if __name__ == "__main__":
             "operacao_pos_horizonte": OPERACAO_POS,
             "mascara_ativa": torch.as_tensor(mascara_np > 0),
             "mascara_falhas": torch.as_tensor(mascara_falhas & (mascara_np > 0)),
+            "mascara_pocos": torch.as_tensor(mascara_pocos & (mascara_np > 0)),
+            "geometria": {k: torch.as_tensor(np.ascontiguousarray(v, dtype=np.float32))
+                          for k, v in geometria.items()},
             "metricas_validacao": {"rmse_canais": val["rmse_canais"].tolist(),
                                    "erro_rel_series": val["erro_rel_series"].tolist(),
                                    "tempo_rom_por_passo_s": val["tempo_rom_por_passo_s"]},

@@ -1,0 +1,6 @@
+[server]
+# .sr3 de malhas grandes passam de 200 MB (limite padrão do Streamlit)
+maxUploadSize = 8192
+
+[browser]
+gatherUsageStats = false
